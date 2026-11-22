@@ -77,8 +77,8 @@ count; `tokens per round` is `accepted/rounds`.
 | sum-1-250 | none | 2 | 35/49 (1.25) | 50/84 (3.85) | +15 |
 
 The same table came out of the control arm, row for row, and the paired delta was +11.417
-(CI95 [10.498, 12.335], n = 48) in the batched arm against +11.375 ([10.468, 12.281]) in the control
-arm. Summaries for each arm: token streams equal across widths 48/48, `token_sha256` equal 48/48,
+(sd 3.213, CI95 [10.498, 12.335], n = 48; t-interval, mean ± t·stdev/√n) in the batched arm against
++11.375 (sd 3.276, [10.438, 12.312]) in the control arm. Summaries for each arm: token streams equal across widths 48/48, `token_sha256` equal 48/48,
 response text equal 48/48, and within a width 8/8 across reps — so the client itself is
 reproducible and a divergence here is not measurement noise.
 
