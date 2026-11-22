@@ -8,12 +8,14 @@
 //! Three things about the seam are worth stating, because each one is a way to draft plausible
 //! tokens from the wrong rows:
 //!
-//! * **The ring is per stream, and the pass writes one ring.** `Hooks.tap_ring` is a single device
-//!   pointer, so a pass that carries lanes (a shared verify, a shared round) has no per-lane ring to
-//!   write into and `tapRingWrite` refuses it (`error.TapRingSharedRound`). A stream's rows therefore
-//!   arrive from its own single-stream passes; `absorb` refuses a buffer that is not the lane's own
-//!   ring (`error.TapRingNotPerLane`), and `hold` refuses a prefix whose rows that ring never got
-//!   (`error.DraftTapNotWritten`).
+//! * **The ring is per stream.** A one-lane pass writes it through `Hooks.tap_ring`; a shared pass
+//!   writes it through the per-lane destination table `Hooks.tap_lanes` — one entry a lane, its ring,
+//!   the position its first row is written at, and the rows the pass writes for it — which is what
+//!   allows a shared verify to batch a drafting round at all. `absorb` still refuses a buffer that is
+//!   not the lane's own ring (`error.TapRingNotPerLane`), and `hold` a prefix whose rows that ring never
+//!   got (`error.DraftTapNotWritten`). A shared pass whose hook carries no table is still refused
+//!   (`error.TapRingSharedRound`): with one ring it would write every lane's rows into the same one, and
+//!   the drafter would read another stream's taps with no error to show it.
 //!
 //! * **A round's prefix is a span, not a buffer.** A round at anchor `a` reads positions
 //!   `[max(0, a + 1 - window), a]` — the same span `cuda_draft2_check.zig` builds out of a capture.
@@ -470,6 +472,15 @@ pub const Draft2 = struct {
         out.tap_rows = self.ringRows();
         out.tap_source = self.tap_source;
         return out;
+    }
+
+    /// A shared pass's tap destination for one stream: its own ring, the position the pass writes its
+    /// first row at, and the rows it writes for it. The drafter knows the ring; the caller's lane view
+    /// knows the position and rows. A stream with no state gets a zero ring, which `Pass.tapRingWrite`
+    /// refuses by name rather than writing another stream's rows into the ring it did name.
+    pub fn dest(self: *Self, s: *Stream, pos: usize, rows: usize) batch.TapDest {
+        const st = self.states.get(s) orelse return .{};
+        return .{ .ring = st.ring.ptr, .pos = pos, .rows = rows };
     }
 
     /// A stream's ring and the positions it holds, for the backend's `features`.

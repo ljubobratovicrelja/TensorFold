@@ -138,6 +138,15 @@ comptime {
     std.debug.assert(layers_n <= 64); // MoeAdd.layers holds a bit a layer
 }
 
+/// One lane's tap destination in a shared pass: the ring its rows go to, the position its first row is
+/// written at, and the rows this pass writes for it. `ring` 0: no destination for that lane. A shared
+/// pass's rows are lane-major, so the entry's rows are the block the copy starts at — the caller's own
+/// lane view, matched against `Lane` in `Pass.tapRingWrite`.
+pub const TapDest = struct { ring: u64 = 0, pos: usize = 0, rows: usize = 0 };
+/// Lanes a shared pass can carry, so a destination table is a field of `Hooks` and not an allocation:
+/// the same cap `cuda_batch_lanes.zig` puts on a round's lanes.
+pub const tap_lanes_max: usize = attn_lanes;
+
 /// A caller's view into the pass. Without any, the pass is the server's prompt pass.
 pub const Hooks = struct {
     logits: Logits = .last,
@@ -169,6 +178,13 @@ pub const Hooks = struct {
     /// Which single 2560-wide row of a tapped layer's four-stream output the ring keeps: the read-out's
     /// mixed row, its normed row, or (the default) the plain mean of the four raw streams.
     tap_source: tapring.TapSource = tapring.TapSource.default,
+    /// Per-lane tap destinations for a shared pass, in the order the pass runs its lanes
+    /// (`cuda_lanes_verify.zig` and `Engine.round`). Empty: the single `tap_ring` above, which the
+    /// one-lane path uses unchanged. Present: `Pass.tapRingWrite` collapses once over all the pass's
+    /// rows and copies each lane's rows into its own ring at its own position, so a shared verify can
+    /// batch a drafting round instead of running one pass a lane.
+    tap_lanes: [tap_lanes_max]TapDest = @splat(TapDest{}),
+    n_tap_lanes: usize = 0,
 };
 
 /// Whether `layer` is one of the pass's taps, and which tap slot it fills.
