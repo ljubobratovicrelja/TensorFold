@@ -367,7 +367,13 @@ pub fn Namespace(comptime Tri: type) type {
                     // the load-time sweep's table prices one stream's own verify pass, which is how a
                     // drafted window runs here (cuda_lanes_verify.zig holds a drafter's round to one
                     // window a pass), so it is reported as a lone stream's cost: no shared round's
-                    // forward was measured and none is claimed
+                    // forward was measured and none is claimed.
+                    //
+                    // The drafter's pass is a separate table and is no longer lone: the drafter times
+                    // itself at 1, 2 and 4 streams (`cuda_drafter2.zig`'s `hold_streams`) and reports the
+                    // arm the process is in. `window_costs_lone` below says only that the *target's*
+                    // forward was timed at one stream; the drafting side is priced from measurement at
+                    // the counts the sweep timed, and the core still extrapolates past 4.
                     .window_costs = self.costs[0..self.n_costs],
                     .lane_costs = self.costs[0..self.n_costs],
                     .window_costs_lone = true,
