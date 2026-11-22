@@ -99,7 +99,7 @@ fn shape(gpu: check.Gpu, e: *prompt.Engine, ops: mtp.Ops(flash.Tri), stream: *cu
         idss[i] = windows[i][0..w];
     }
     const n = widths.len;
-    try ops.verifyMany(seqs[0..n], ds[0..n], idss[0..n], shared);
+    try ops.verifyMany(seqs[0..n], ds[0..n], idss[0..n], shared, .{});
     try stream.synchronize();
     const got = try gpa.alloc(u8, @max(row_bytes, hidden) * 16);
     defer gpa.free(got);

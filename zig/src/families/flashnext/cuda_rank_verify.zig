@@ -96,7 +96,7 @@ pub fn send(s: *Session, comptime Tri: type, tri: Tri, seqs: []const *prompt.Seq
     const h = try s.command(.{ .kind = .verify_many, .arg = seqs.len, .bytes = @intCast(bytes.len) }, bytes);
     errdefer s.poison();
     const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
-    try ops.verifyMany(seqs, ds, idss, out);
+    try ops.verifyMany(seqs, ds, idss, out, .{});
     try s.ack(h);
 }
 
@@ -125,7 +125,7 @@ pub fn receive(s: *Session, comptime Tri: type, tri: Tri, h: wire.Header, payloa
         idss[w] = f.window(w, &tokens[w]);
     }
     const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
-    try ops.verifyMany(seqs[0..f.count], ds[0..f.count], idss[0..f.count], logits);
+    try ops.verifyMany(seqs[0..f.count], ds[0..f.count], idss[0..f.count], logits, .{});
 }
 
 test {

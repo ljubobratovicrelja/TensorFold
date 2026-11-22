@@ -549,3 +549,58 @@ loaded checkpoint head", uninitialised `n_costs` panicking at `cuda_lanes.zig:35
 byte-for-byte on `ada4045db` built in a scratch worktree: 9483/9562, same two compile errors, same
 panic and same poisoned index. They predate the top-5 change and are not mine to fix silently.
 
+
+## §17 — the production shape, and why the lane work could not be measured there before
+
+Date: 2026-11-22. Artifact: `~/runs/dflash2/2026-11-22-ml7-production-shape/`.
+
+**The blocker was a missing merge, not a memory wall.** The whole ML chain (ML1..ML6) ran on a branch
+cut from `dflash2`, whose `zig/` tree was 1088 lines behind `running` and therefore lacked
+`87b2fc50e cuda: post-load admission reads total - reserve - held, not MemAvailable`. The post-load
+probe measured `MemAvailable` right after the model's ~75 GiB was issued and read 14.07-17.46 GiB
+where the honest quantity is ~35, so `--parallel 4 --context 262144` refused on every arm. Merging
+`running` into the branch (clean) is the whole fix; the same flags then boot:
+
+    model 72.93 GiB; 4 streams at once, 4.72 GiB each at a 262144-token window (fp8 caches),
+    of 37.7 GiB left after a 9.0 GiB reserve
+
+The model figure also moves 75.40 -> 72.93 GiB because the merge brings the target's fp8 `lm_head`.
+Capping `--prompt-cache-gib` was never the lever (2 GiB -> 0 GiB left the admission number unchanged),
+and `tensorfold info`'s 95.48 GiB is the on-disk checkpoint, not the loaded footprint.
+
+**The drafter now scales lanes in the served shape.** `--parallel 4 --context 262144 --kv-cache fp8`,
+fixed 19k prompt, greedy, warm, `prompt=19039` on every request:
+
+| arm | 1 lane | 2 lanes | 4 lanes | 4/1 aggregate | 4-lane round |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTP | 62.8 | 94.9 | 144.1 | 2.29x | 88.94 ms (1.40x) |
+| DFlash2 affine4, batched verify (ML3) | 58.5 | 100.1 | 136.9 | **2.34x** | 98.77 ms (1.79x) |
+| same, `TF_FLASHNEXT_WINDOW_ROWS=1` (pre-ML3) | 59.3 | 64.3 | 63.1 | 1.06x | 239.65 ms (4.43x) |
+
+Batching changes no work: both drafter arms serve `rounds=62 accepted=193/417 sha=3d991f2c070a` at
+four lanes, i.e. the same drafts accepted and the same text, at 35.5 tok/s per stream against 15.9.
+Verdict: **FIXED** — the round is no longer per-lane, and ML3's cap lift is what does it.
+
+**`TF_FLASHNEXT_ATTN_LANES=1` under an fp8 cache was a dead round, now a fallback.** The lanes
+attention kernels stage bf16 rows (`attnPrepLanes`, `attnChunksLanes`, `cuda_glue.zig:341/:369`) and
+`useAttn` never checked `kv8`, so the flag produced `FlashNextKv8LanesUnsupported` on every multi-lane
+round. `useAttn` now returns false when the glue is `kv8`; verified serving four lanes with the flag
+set under fp8 (`failed=0`, 106.6 aggregate at 128 tokens). Verdict: **FIXED (safety)**.
+
+Not measured: vision, the disk imprint tier, and real-traffic thinking prompts at this width.
+
+**The same ladder at the tuned sampling** (temp 1.0 / top-p .95 / top-k 20, same shape, same session,
+three arms, `--temperature 1.0 --seed 1234`), because greedy is not the setting this model is
+benchmarked at:
+
+| arm | 1 lane | 2 lanes | 4 lanes | 4/1 aggregate |
+| --- | ---: | ---: | ---: | ---: |
+| MTP | 55.4 | 87.5 | 128.0 | 2.31x |
+| DFlash2 affine4, batched verify | 49.0 | 77.1 | 103.0 | 2.10x |
+| same, `WINDOW_ROWS=1` (pre-ML3) | 49.5 | 56.0 | 58.5 | 1.18x |
+
+Rounds at 4 lanes: MTP 91.9 ms, batched 124.1 ms, control 240.6 ms. Sampling costs the drafter arm
+about 25% of its aggregate against greedy (136.9 -> 103.0 at four lanes) because the drafts are drawn
+from a distribution rather than an argmax, and it costs the control almost nothing (63.1 -> 58.5) —
+the gap between the two arms is *wider* under sampling, not narrower. The conclusion does not depend
+on the sampling setting.

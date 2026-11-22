@@ -21,6 +21,8 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
     var seqs: [round_streams]*prompt.Seq = undefined;
     var ds: [round_streams]*mtp.Draft = undefined;
     var idss: [round_streams][]const u32 = undefined;
+    var group: [round_streams]*lanes.Stream = undefined;
+    var lens: [round_streams]usize = @splat(0);
     var at: usize = 0;
     while (at < drafted.len) {
         var n: usize = 0;
@@ -32,6 +34,8 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             seqs[n] = &l.seq;
             ds[n] = &l.draft.?;
             idss[n] = row_ids[drafted[at + n]][0..w.rows()];
+            group[n] = w.stream;
+            lens[n] = w.rows();
             rows += w.rows();
         }
         if (n == 1 or cap <= 1) {
@@ -39,8 +43,8 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
                 var t0: u64 = 0;
                 if (std.c.getenv("TF_TAP_TIME") != null) t0 = nowNs();
                 // a lone window is a pass over one stream's own rows: its tap ring takes them, and the
-                // drafter finds them here (a batched pass writes no ring at all, which is why
-                // cuda_lanes.zig gives a drafting round `cap = 1`)
+                // drafter finds them here (a batched pass with no destination table writes no ring, which
+                // is why `cap = 1` was the drafter's cap before the table existed)
                 const o = self.opsTapped(wins[wi].stream);
                 // The slots this pass writes are `fed0 .. fed0 + n`: the window's own rows, which the
                 // position check in cuda_lanes.zig names `seq.fed + 1 + r` (one-based token positions),
@@ -58,8 +62,22 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
                 if (self.drafter) |draft2| draft2.note(wins[wi].stream, fed0, fed0 + @as(u64, @intCast(ids.len)));
             }
         } else if (self.ranks) |r| {
+            // a ranked pass carries no per-lane destination: the collective's verify has no hook
             try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
-        } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+        } else {
+            // A shared pass writes a ring a lane through the destination table, so a drafting round can
+            // batch: one pass over all its lanes' rows, each lane's collapsed rows landing in that lane's
+            // own ring at that lane's own position (`Pass.tapRingWrite`'s per-lane path).
+            const tap = try self.tapGroup(.{}, group[0..n], lens[0..n]);
+            // read before the pass: `verifyMany` moves each `fed` by its window, and both the destination
+            // and the note must name the rows this pass writes, not the next window's slots
+            var fed0: [round_streams]u64 = @splat(0);
+            for (0..n) |i| fed0[i] = seqs[i].fed;
+            try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr, tap);
+            // the pass wrote each lane's ring, so each lane's span is now covered — the same spans the lone
+            // path notes, one per lane. Without a table the pass wrote no ring and notes nothing.
+            if (tap.n_tap_lanes > 0) if (self.drafter) |dr| for (0..n) |i| dr.note(group[i], fed0[i], fed0[i] + @as(u64, @intCast(lens[i])));
+        }
         if (n > 1 and cap > 1 and self.ranks == null) {
             var sms: [round_streams]?mtp.Sampling = undefined;
             var masks: [round_streams][]const u32 = undefined;

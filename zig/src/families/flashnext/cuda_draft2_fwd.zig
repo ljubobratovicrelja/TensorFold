@@ -427,6 +427,173 @@ pub const Bufs = struct {
     attn_po: u64,
 };
 
+/// The widest block batch the forward takes at once: `S * block` rows must fit one `ctx_chunk`, the
+/// row count every chunked launch is sized for, so eight blocks is the ceiling.
+pub const max_batch: usize = 8;
+
+/// `TF_FLASHNEXT_DRAFT_BATCH=1`: one `hold` call drafts its lanes as one batch. Read per call, so
+/// one binary serves both arms of the A/B. Like the other lenient switches, only `1` turns it on.
+pub fn batchFromEnv() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_DRAFT_BATCH") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+/// A round of `S` blocks: `place`'s layout `S` blocks deep, block-major. A row-wise stage — the fuse,
+/// the block's embedding, the seven projections a layer, the silu-mul, the head's rank — writes
+/// `S * block` rows in one launch, so its weight streams once for the whole batch instead of once a
+/// block. A stage that is not row-wise gets block `b`'s slice through `view`: the dynamic convolutions
+/// are causal inside their own launch's row range, the rotation is per row at its own position, the
+/// block attention reads its own ring, and the selector's walk is serial in the step. Those stay one
+/// launch a block.
+pub const BatchBufs = struct {
+    /// One fuse pass: `ctx_chunk` tap rows in, `ctx_chunk` fused rows out, in pass order. A pass takes
+    /// whatever each block still needs up to the chunk, so the rows are not in block order.
+    tap: u64,
+    fus: u64,
+    /// The batch's ids: each block's anchor then its `block - 1` masks.
+    ids: u64,
+    /// The per-block prefix staging, `ctx_chunk` rows each.
+    ctx: u64,
+    kcr: u64,
+    kc: u64,
+    vc: u64,
+    h: u64,
+    h2: u64,
+    x: u64,
+    xin: u64,
+    dyn: u64,
+    qraw: u64,
+    q: u64,
+    kraw: u64,
+    kb: u64,
+    vb: u64,
+    att: u64,
+    o: u64,
+    gate: u64,
+    up: u64,
+    act: u64,
+    hn: u64,
+    cand: u64,
+    unary: u64,
+    prop: u64,
+    /// One `Fault` record a block: the batch's blocks can fault independently.
+    err: u64,
+    sums: u64,
+    part: u64,
+    lg: u64,
+    attn_pm: u64,
+    attn_pl: u64,
+    attn_po: u64,
+    /// The quantised head's staging for `S * (block - 1)` rows: `placeHead` at the batch width.
+    hpart: u64,
+    hids: u64,
+    hresc: u64,
+
+    const Self = @This();
+
+    /// Block `blk`'s slice, spelled as a one-block `Bufs`, so the block-scoped launches take exactly
+    /// the argument lists they always took. The group sums are shared: one projection's sums are
+    /// consumed by the decode queued after them on this stream.
+    pub fn view(bb: *const Self, c: Config, blk: usize) Bufs {
+        const B = c.block;
+        const R = B - 1;
+        const row = c.hidden * 2;
+        const qrow = c.qWidth() * 2;
+        const kvrow = c.kvWidth() * 2;
+        const irow = c.intermediate * 2;
+        return .{
+            .fus = bb.fus,
+            .ids = bb.ids + blk * B * 4,
+            .ctx = bb.ctx + blk * ctx_chunk * row,
+            .h = bb.h + blk * B * row,
+            .h2 = bb.h2 + blk * B * row,
+            .x = bb.x + blk * B * row,
+            .xin = bb.xin + blk * B * row,
+            .dyn = bb.dyn + blk * B * c.dynamic() * 2,
+            .qraw = bb.qraw + blk * B * qrow,
+            .q = bb.q + blk * B * qrow,
+            .kraw = bb.kraw + blk * B * kvrow,
+            .kb = bb.kb + blk * B * kvrow,
+            .vb = bb.vb + blk * B * kvrow,
+            .kcr = bb.kcr + blk * ctx_chunk * kvrow,
+            .kc = bb.kc + blk * ctx_chunk * kvrow,
+            .vc = bb.vc + blk * ctx_chunk * kvrow,
+            .att = bb.att + blk * B * qrow,
+            .o = bb.o + blk * B * row,
+            .gate = bb.gate + blk * B * irow,
+            .up = bb.up + blk * B * irow,
+            .act = bb.act + blk * B * irow,
+            .hn = bb.hn + blk * R * row,
+            .cand = bb.cand + blk * R * c.topk * 4,
+            .unary = bb.unary + blk * R * c.topk * 4,
+            .prop = bb.prop + blk * R * 4,
+            .err = bb.err + blk * 16,
+            .sums = bb.sums,
+            .part = bb.part + blk * R * c.topk * 8 * headTiles(c),
+            .lg = bb.lg + blk * R * c.vocab * 4,
+            .attn_pm = bb.attn_pm + blk * attn_split_max * B * c.heads * 4,
+            .attn_pl = bb.attn_pl + blk * attn_split_max * B * c.heads * 4,
+            .attn_po = bb.attn_po + blk * attn_split_max * B * c.heads * c.head_dim * 4,
+        };
+    }
+};
+
+/// The batch's layout, `S` blocks deep. Sizes are `place`'s with `block` replaced by `S * block`, the
+/// head's tables by `S * (block - 1)`, and the per-block staging by `S * ctx_chunk`.
+pub fn placeBatch(c: Config, base: u64, S: usize, out: ?*BatchBufs) !usize {
+    const B = c.block;
+    const R = B - 1;
+    const dyn = c.dynamic();
+    const rows = S * B;
+    const hrows = S * R;
+    const sizes = .{
+        .{ "tap", try bytes(.{ ctx_chunk, c.n_taps, c.hidden, 2 }) },
+        .{ "fus", try bytes(.{ ctx_chunk, c.hidden, 2 }) },
+        .{ "ids", try bytes(.{ rows, 4 }) },
+        .{ "ctx", try bytes(.{ S, ctx_chunk, c.hidden, 2 }) },
+        .{ "h", try bytes(.{ rows, c.hidden, 2 }) },
+        .{ "h2", try bytes(.{ rows, c.hidden, 2 }) },
+        .{ "x", try bytes(.{ rows, c.hidden, 2 }) },
+        .{ "xin", try bytes(.{ rows, c.hidden, 2 }) },
+        .{ "dyn", try bytes(.{ rows, dyn, 2 }) },
+        .{ "qraw", try bytes(.{ rows, c.qWidth(), 2 }) },
+        .{ "q", try bytes(.{ rows, c.qWidth(), 2 }) },
+        .{ "kraw", try bytes(.{ rows, c.kvWidth(), 2 }) },
+        .{ "kb", try bytes(.{ rows, c.kvWidth(), 2 }) },
+        .{ "vb", try bytes(.{ rows, c.kvWidth(), 2 }) },
+        .{ "kcr", try bytes(.{ S, ctx_chunk, c.kvWidth(), 2 }) },
+        .{ "kc", try bytes(.{ S, ctx_chunk, c.kvWidth(), 2 }) },
+        .{ "vc", try bytes(.{ S, ctx_chunk, c.kvWidth(), 2 }) },
+        .{ "att", try bytes(.{ rows, c.qWidth(), 2 }) },
+        .{ "o", try bytes(.{ rows, c.hidden, 2 }) },
+        .{ "gate", try bytes(.{ rows, c.intermediate, 2 }) },
+        .{ "up", try bytes(.{ rows, c.intermediate, 2 }) },
+        .{ "act", try bytes(.{ rows, c.intermediate, 2 }) },
+        .{ "hn", try bytes(.{ hrows, c.hidden, 2 }) },
+        .{ "cand", try bytes(.{ hrows, c.topk, 4 }) },
+        .{ "unary", try bytes(.{ hrows, c.topk, 4 }) },
+        .{ "prop", try bytes(.{ hrows, 4 }) },
+        .{ "err", try bytes(.{ S, 4, 4 }) },
+        .{ "sums", try bytes(.{ @max(rows, ctx_chunk), sumsWidth(c) / 64, 4 }) },
+        .{ "part", try bytes(.{ headTiles(c), hrows, c.topk, 8 }) },
+        .{ "lg", try bytes(.{ hrows, c.vocab, 4 }) },
+        .{ "attn_pm", try bytes(.{ S, attn_split_max, B, c.heads, 4 }) },
+        .{ "attn_pl", try bytes(.{ S, attn_split_max, B, c.heads, 4 }) },
+        .{ "attn_po", try bytes(.{ S, attn_split_max, B, c.heads, c.head_dim, 4 }) },
+        // the quantised head's staging at the batch width: `placeHead` sized for `hrows`
+        .{ "hpart", try bytes(.{ headTiles(c), hrows, head_kcov, 8 }) },
+        .{ "hids", try bytes(.{ hrows, head_kcov, 4 }) },
+        .{ "hresc", try bytes(.{ hrows, head_kcov, 4 }) },
+    };
+    var total: usize = 0;
+    inline for (sizes) |sz| {
+        const at = (total + 255) & ~@as(usize, 255);
+        total = try std.math.add(usize, at, sz[1]);
+        if (out) |b| @field(b, sz[0]) = base + at;
+    }
+    return total;
+}
+
 /// The proposal `tf_fxd2_select` writes instead of a token when it refuses a codebook index: no
 /// vocabulary holds this id, so a caller that only reads the proposals still cannot accept one.
 pub const bad_proposal: u32 = 0xFFFF_FFFF;
@@ -899,6 +1066,13 @@ pub const Draft = struct {
     /// The quantised head (`TF_FLASHNEXT_HEAD_FP8=1`), or null: the shipped arm, where `headw` holds
     /// the tiled bf16 table and `headTopk` never branches on this field.
     hfp: ?HeadFp8 = null,
+    /// The batch round's buffers (`TF_FLASHNEXT_DRAFT_BATCH=1`), booked once at `max_batch` blocks so a
+    /// batch of any width `S <= max_batch` addresses the same bytes. Null until the first batch.
+    batch: ?BatchBufs = null,
+    bbuf: ?cuda.DeviceBuffer = null,
+    /// The quantised head's staging at the batch width, inside `bbuf`: `hfp.est` is sized for one
+    /// block's rows, so a batch needs its own. Null when the head is not quantized.
+    bhead: ?HeadStage = null,
     /// The weights' precision, resolved at load: `want` when the caller named one, else what the
     /// checkpoint's own tensors say. Every projection's dispatch reads this one enum.
     precision: Precision,
@@ -1172,6 +1346,215 @@ pub const Draft = struct {
         st.invalidate();
     }
 
+    /// The batch's buffers, booked once at `max_batch` blocks so any narrower batch addresses the same
+    /// bytes. The first batch pays the allocation; `qpart` grows to the head's batched shape, which is
+    /// the only buffer here the body already owns.
+    fn ensureBatch(s: *Self) !void {
+        if (s.batch != null) return;
+        const buf = try cuda.DeviceBuffer.alloc(s.d, try placeBatch(s.c, 0, max_batch, null));
+        var bb: BatchBufs = undefined;
+        _ = try placeBatch(s.c, buf.ptr, max_batch, &bb);
+        s.bbuf = buf;
+        s.batch = bb;
+        if (s.hfp != null) s.bhead = .{ .part = bb.hpart, .ids = bb.hids, .resc = bb.hresc };
+        if (s.lane) |lane| if (s.hfp) |h| {
+            const need = lane.partBytes(max_batch * (s.c.block - 1), h.w);
+            if (need > 0 and need > (if (s.qpart) |b| b.len else 0)) {
+                const fresh = try cuda.DeviceBuffer.alloc(s.d, need);
+                if (s.qpart) |*b| b.free();
+                s.qpart = fresh;
+            }
+        };
+    }
+
+    /// A round of `S` blocks at once (`TF_FLASHNEXT_DRAFT_BATCH=1`): the same kernels `draft` runs, over
+    /// `S * block` rows for the stages that are row-wise — the fuse, the embedding lookup, the seven
+    /// projections a layer, the silu-mul, the head's rank — and one launch a block for the stages that
+    /// are not, because they are causal inside their own row range (the convolutions), per row at their
+    /// own position (the rotation), per block over their own ring (the attention), or serial in the step
+    /// (the selector's walk).
+    ///
+    /// Every block keeps its own `State`: its own rings, its own fused rows, its own trusted span. The
+    /// batch changes how a launch is addressed, not what it reads. The row-wise kernels are bit-identical
+    /// a row at a time (`denseBatch`'s bytes are `dense`'s, the tensor-core head one CTA a tile-row pair),
+    /// so a block batched with others proposes the same ids as the same block alone on the same fixture
+    /// rows — gate 3 of this card measures that, because per-block attention and a per-block selector make
+    /// identity a measurement rather than an argument.
+    ///
+    /// Ends with the stream synchronised, as `draft` does: the proposals are read back to the host.
+    pub fn draftBatch(s: *Self, states: []const *State, rounds: []const Round, outs: []const []u32) !void {
+        const c = s.c;
+        const B = c.block;
+        const S = states.len;
+        if (S == 0) return error.DraftNoLanes;
+        if (S > max_batch) return error.DraftRoundTooWide;
+        if (S == 1) return s.draft(states[0], rounds[0], outs[0]);
+        const R = S * B; // the batch's rows
+        const HR = S * (B - 1); // the head's rows: each block's rows 1..B-1, in block order
+
+        for (rounds, outs, 0..) |r, o, i| {
+            if (o.len != B - 1) return error.BadProposalCount;
+            if (r.ctx_len > c.window) return error.ContextPastWindow;
+            if (r.ctx_len > 0 and r.ctx == 0) return error.ContextRowsMissing;
+            if (@as(u64, r.ctx_len) > r.position) return error.ContextPastPosition;
+            if (r.anchor >= c.vocab) return error.AnchorPastVocab;
+            if (r.position > @as(u64, std.math.maxInt(i64)) -| B) return error.PositionOutOfRange;
+            // per block, as in `draft`: a round that jumped is a hole this round did not write
+            if (states[i].end != 0 and r.position > states[i].end) return error.DraftContextGap;
+        }
+
+        try s.ensureBatch();
+        const bb = s.batch.?;
+        const base = s.bbuf.?.ptr;
+
+        // the batch's ids: each block's anchor then its masks, one upload
+        var ids: [max_batch * max_block]u32 = @splat(0);
+        for (rounds, 0..) |r, i| {
+            ids[i * B] = r.anchor;
+            for (ids[i * B + 1 .. (i + 1) * B]) |*id| id.* = c.mask;
+        }
+        try s.bbuf.?.upload(@intCast(bb.ids - base), std.mem.sliceAsBytes(ids[0..R]));
+        // every block's fault record cleared before any kernel is queued, as `draft` does
+        var zeros: [max_batch * 16]u8 = @splat(0);
+        try s.bbuf.?.upload(@intCast(bb.err - base), zeros[0 .. S * 16]);
+
+        // ---- the fuse: one pass of `ctx_chunk` rows, taking whatever each block still needs -------
+        const k = c.n_taps * c.hidden;
+        const H = c.hidden;
+        var blk: [max_batch]struct { lo: u64, hi: u64, p: u64 } = undefined;
+        for (rounds, 0..) |r, i| {
+            const lo: u64 = r.position - r.ctx_len;
+            blk[i] = .{ .lo = lo, .hi = r.position, .p = fuseFrom(lo, r.position, states[i].fused_lo, states[i].fused_end) };
+        }
+        const t0 = nowNs(s.io);
+        var t_fuse: u64 = 0;
+        var run: [max_batch]struct { first: u64, n: usize } = undefined;
+        while (true) {
+            var total: usize = 0;
+            for (0..S) |i| {
+                run[i] = .{ .first = blk[i].p, .n = 0 };
+                if (blk[i].p >= blk[i].hi) continue;
+                const n: usize = @intCast(@min(@as(u64, ctx_chunk - total), blk[i].hi - blk[i].p));
+                run[i] = .{ .first = blk[i].p, .n = n };
+                total += n;
+            }
+            if (total == 0) break;
+            var at: usize = 0;
+            for (0..S) |i| {
+                if (run[i].n == 0) continue;
+                try copyOut(s, bb.tap + at * k * 2, run[i].n * k * 2, rounds[i].ctx + (run[i].first - blk[i].lo) * k * 2);
+                at += run[i].n;
+            }
+            try fuseGemm(s, bb.tap, bb.fus, total);
+            var src: usize = 0;
+            for (0..S) |i| {
+                if (run[i].n == 0) continue;
+                const slot: usize = @intCast(run[i].first % c.window);
+                const head = @min(run[i].n, c.window - slot);
+                const fused = states[i].fused.ptr;
+                try rmsnorm(s, bb.fus + src * H * 2, s.w.hidden_norm, fused + slot * H * 2, head);
+                if (run[i].n > head) try rmsnorm(s, bb.fus + (src + head) * H * 2, s.w.hidden_norm, fused, run[i].n - head);
+                src += run[i].n;
+            }
+            for (0..S) |i| blk[i].p += run[i].n;
+        }
+        for (rounds, 0..) |r, i| {
+            const lo: u64 = r.position - r.ctx_len;
+            states[i].fused_lo = lo;
+            states[i].fused_end = r.position;
+        }
+        if (s.timing) {
+            try s.stream.synchronize();
+            t_fuse = nowNs(s.io) - t0;
+        }
+
+        // ---- the block rows: one embedding lookup for the batch, then the layers ------------------
+        try embed(s, bb.ids, bb.h, R);
+        const tL0 = if (s.timing) blkstart(s) else 0;
+        for (s.w.layers, 0..) |l, i| {
+            const dyn = c.dynamic();
+            const qw = c.qWidth();
+            const kvw = c.kvWidth();
+            try rmsnorm(s, bb.h, l.input_norm, bb.x, R);
+            try dense(s, bb.x, l.attn_conv, bb.dyn, dyn, H, R);
+            for (0..S) |b| { const v = bb.view(c, b); try dynConv(s, v.x, v.dyn, l.attn_base, 0, v.xin, 0); }
+            try projBatch(s, bb.xin, l.q, bb.qraw, qw, H, R, bb.sums);
+            try projBatch(s, bb.xin, l.k, bb.kraw, kvw, H, R, bb.sums);
+            try projBatch(s, bb.xin, l.v, bb.vb, kvw, H, R, bb.sums);
+            for (0..S) |b| {
+                const v = bb.view(c, b);
+                const pos: c_longlong = @intCast(rounds[b].position);
+                const lo: c_longlong = @intCast(rounds[b].position - rounds[b].ctx_len);
+                try normRope(s, v.qraw, l.q_norm, v.q, qw, c.heads, pos, B);
+                try normRope(s, v.kraw, l.k_norm, v.kb, kvw, c.kv_heads, pos, B);
+                try s.prefix(states[b], &v, l, i, rounds[b]);
+                try attn(s, states[b], i, &v, lo, rounds[b].ctx_len, B);
+            }
+            try projBatch(s, bb.att, l.o, bb.o, H, qw, R, bb.sums);
+            for (0..S) |b| { const v = bb.view(c, b); try dynConv(s, v.o, v.dyn, l.attn_base, v.h, v.h2, 1); }
+            try rmsnorm(s, bb.h2, l.post_norm, bb.x, R);
+            try dense(s, bb.x, l.mlp_conv, bb.dyn, dyn, H, R);
+            for (0..S) |b| { const v = bb.view(c, b); try dynConv(s, v.x, v.dyn, l.mlp_base, 0, v.xin, 0); }
+            try projBatch(s, bb.xin, l.gate, bb.gate, c.intermediate, H, R, bb.sums);
+            try projBatch(s, bb.xin, l.up, bb.up, c.intermediate, H, R, bb.sums);
+            try siluMul(s, bb.gate, bb.up, bb.act, R * c.intermediate);
+            try projBatch(s, bb.act, l.down, bb.o, H, c.intermediate, R, bb.sums);
+            for (0..S) |b| { const v = bb.view(c, b); try dynConv(s, v.o, v.dyn, l.mlp_base, v.h2, v.h, 1); }
+        }
+
+        // ---- head, selector, read-back -------------------------------------------------------------
+        const tH0 = if (s.timing) blkstart(s) else 0;
+        for (0..S) |b| {
+            const v = bb.view(c, b);
+            try rmsnorm(s, v.h + H * 2, s.w.norm, v.hn, B - 1);
+        }
+        try headTopk(s, bb.hn, HR, bb.part, bb.cand, bb.unary, bb.lg, s.bhead);
+        const tS0 = if (s.timing) blkstart(s) else 0;
+        for (0..S) |b| {
+            const v = bb.view(c, b);
+            try select(s, v.hn, B - 1, v.cand, v.unary, v.err, rounds[b].anchor, v.prop);
+        }
+        var held: [max_batch * (max_block - 1)]u32 = @splat(0);
+        var faults: [max_batch]Fault = @splat(.{});
+        try s.stream.synchronize();
+        try s.bbuf.?.download(@intCast(bb.prop - base), std.mem.sliceAsBytes(held[0..HR]));
+        try s.bbuf.?.download(@intCast(bb.err - base), std.mem.asBytes(&faults)[0 .. S * 16]);
+        if (s.timing) {
+            const ms = struct {
+                fn f(v: u64) f64 {
+                    return @as(f64, @floatFromInt(v)) / 1e6;
+                }
+            }.f;
+            const t1 = nowNs(s.io);
+            std.log.info("draft2 batch: {d} blocks, {d:.1} ms = fuse {d:.1} + layers {d:.1} + head {d:.1} + select {d:.1}", .{
+                S, ms(t1 - t0), ms(t_fuse), ms(tH0 - tL0), ms(tS0 - tH0), ms(t1 - tS0),
+            });
+        }
+        for (0..S) |b| {
+            const rows = B - 1;
+            if (faults[b].flag != 0) {
+                std.log.err("draft2 select: {s}[{d}] at block step {d} (position {d}) is past the {d}-token *** refusing the batch", .{
+                    faults[b].codebook(), faults[b].index, faults[b].position, rounds[b].position + 1 + @as(u64, faults[b].position), c.vocab,
+                });
+                return error.SelectorIndexOutOfVocab;
+            }
+            if (std.mem.indexOfScalar(u32, held[b * rows .. b * rows + rows], bad_proposal) != null) return error.SelectorIndexOutOfVocab;
+            @memcpy(outs[b], held[b * rows .. b * rows + rows]);
+            // the same bookkeeping `draft` does, per block: the round's kernels have landed
+            states[b].end = rounds[b].position + B;
+            states[b].kv_lo = rounds[b].position - rounds[b].ctx_len;
+            states[b].kv_end = rounds[b].position;
+        }
+    }
+
+    /// A timing boundary: the point the queue has actually reached, so a batch's stages separate the
+    /// way `draft`'s do. Costs a sync only when `TF_DRAFT2_TIME` is set.
+    fn blkstart(s: *Self) u64 {
+        if (!s.timing) return 0;
+        s.stream.synchronize() catch return 0;
+        return nowNs(s.io);
+    }
+
     /// One layer's keys and values: the keys' `ringRows * kvWidth` rows, then the values'.
     fn layerStride(c: Config) usize {
         return 2 * c.ringRows() * c.kvWidth() * 2;
@@ -1233,7 +1616,7 @@ pub const Draft = struct {
         // layer reads the same rows, and the rows the last round fused are still good
         if (s.stg) |k| k.start();
         try s.fusePrefix(st, &b, r);
-        try embed(s, b.ids, b.h);
+        try embed(s, b.ids, b.h, B);
         // the round's one shared stage: the prefix's five taps fused per position, plus the block's
         // embedding lookup. Its rows are a window wide, so it records a clock and no tensor — the
         // check summarises the fused ring itself.
@@ -1268,7 +1651,7 @@ pub const Draft = struct {
         }
         try rmsnorm(s, b.h + c.hidden * 2, s.w.norm, b.hn, rows);
         try stageNamed(s, "final_norm_block", &.{.{ .ptr = b.hn, .cols = c.hidden }}, rows, c.hidden, .bf16);
-        try headTopk(s, b.hn, rows, b.part, b.cand, b.unary, b.lg);
+        try headTopk(s, b.hn, rows, b.part, b.cand, b.unary, b.lg, null);
         // the head's two tables: the top-16 ids one row, and their fp32 logits. Ids first, because
         // that entry carries the head's clock; the values are read back from the same landing.
         try stageNamed(s, "logits_top16_ids", &.{.{ .ptr = b.cand, .cols = c.topk }}, rows, c.topk, .u32);
@@ -1770,8 +2153,8 @@ fn siluMul(s: *Draft, gate: u64, up: u64, out: u64, n: usize) !void {
 }
 
 /// `out[r] = table[ids[r]]`, a bit copy a row (`tf_q35_embed_bf16`: grid (rows), 256 threads).
-fn embed(s: *Draft, ids: u64, out: u64) !void {
-    return s.rows.embedRows(s.stream, ids, s.target.embed, out, s.c.block, s.c.hidden, 0);
+fn embed(s: *Draft, ids: u64, out: u64, rows: usize) !void {
+    return s.rows.embedRows(s.stream, ids, s.target.embed, out, rows, s.c.hidden, 0);
 }
 
 /// The head, two passes: `tf_fxd2_headtile(X, HEAD, PARTIAL, H, V, topk, rows, tile)` on grid
@@ -1789,16 +2172,19 @@ fn embed(s: *Draft, ids: u64, out: u64) !void {
 /// fp32 logits, the top `topk` a row descending, ids and values as `[rows, topk]` tables the
 /// selector walks by step. A logit that ties across a tile boundary orders by which list the merge
 /// read first, which is the same caveat `fxd2_insert` already carries for threads.
-fn headTopk(s: *Draft, x: u64, rows: usize, part: u64, ids: u64, val: u64, lg: u64) !void {
+fn headTopk(s: *Draft, x: u64, rows: usize, part: u64, ids: u64, val: u64, lg: u64, stage: ?HeadStage) !void {
     const c = s.c;
     // `cand` and `unary` are booked for the block's first `block - 1` rows and no more: a row past
     // that writes past the scratch, and a caller that scored eight rows would be as wrong as one
-    // that scored none. `part` is booked for `rows` the same way.
-    if (rows == 0 or rows > c.block - 1) return error.BadProposalCount;
+    // that scored none. `part` is booked for `rows` the same way. A batch's `rows` can be `S *
+    // (block - 1)`: the tensor-core block is BM = 16, so `lg` keeps one row a `rows`-wide table and
+    // the grid's y dimension carries the row groups — a CTA's arithmetic is unchanged, so a batched
+    // row's logits are bit-identical to the same row alone.
+    if (rows == 0 or rows > max_batch * (c.block - 1)) return error.BadProposalCount;
     // `TF_FLASHNEXT_HEAD_FP8=1` (and a directory, refused at `open` otherwise): rank through the
     // quantised table and rescore the survivors in bf16. Null — the shipped arm — falls straight
     // through to the two passes below, which never see this field.
-    if (s.hfp) |*h| return headRankFp8(s, h, x, rows, ids, val, lg);
+    if (s.hfp) |*h| return headRankFp8(s, h, x, rows, stage orelse h.est, ids, val, lg);
     const tiles = headTiles(c);
     const threads: u32 = 256;
     // the dot on glm_mm's tensor cores: [rows, H] x [V, H]^T into fp32 logits — one BM=16 block
@@ -1811,7 +2197,7 @@ fn headTopk(s: *Draft, x: u64, rows: usize, part: u64, ids: u64, val: u64, lg: u
     var t_topk: i128 = 0;
     if (split) try s.stream.synchronize();
     var t0: i128 = if (split) nowNs(s.io) else 0;
-    try launch(s, s.m16, .{ @intCast((c.vocab + 63) / 64), 1, 1 }, 128, m16Shared(), .{
+    try launch(s, s.m16, .{ @intCast((c.vocab + 63) / 64), @intCast((rows + 15) / 16), 1 }, 128, m16Shared(), .{
         x,                      @as(c_longlong, @intCast(c.hidden)), s.headw.ptr, @as(u64, 0), lg, @as(u64, 0),
         @as(c_int, 1),          @as(c_int, @intCast(rows)),          @as(c_int, @intCast(c.vocab)),
         @as(c_int, @intCast(c.hidden)), @as(c_int, 1),
@@ -1872,7 +2258,7 @@ fn headTopk(s: *Draft, x: u64, rows: usize, part: u64, ids: u64, val: u64, lg: u
 /// is the same `[rows, vocab]` fp32 staging the shipped path writes, so a traced round and
 /// `TF_FLASHNEXT_LG_DUMP` mean the same thing on both arms (the dump then holds the *fp8* logits,
 /// which is what makes the rank's table inspectable apart from the rescore).
-fn headRankFp8(s: *Draft, h: *HeadFp8, x: u64, rows: usize, ids: u64, val: u64, lg: u64) !void {
+fn headRankFp8(s: *Draft, h: *HeadFp8, x: u64, rows: usize, stage: HeadStage, ids: u64, val: u64, lg: u64) !void {
     const c = s.c;
     const tiles = headTiles(c);
     const lane = if (s.lane) |*l| l else return error.DrafterPrecisionMismatch;
@@ -1882,29 +2268,29 @@ fn headRankFp8(s: *Draft, h: *HeadFp8, x: u64, rows: usize, ids: u64, val: u64, 
     try lane.matmulF32(s.stream, x, c.hidden, rows, h.w, lg, part);
     // 2. one candidate list a tile
     try launch(s, h.rank_tile, .{ @intCast(tiles), @intCast(rows), 1 }, 256, @intCast(head_tile * 8), .{
-        lg, h.est.part, ci(c.vocab), ci(head_kcov), ci(rows), ci(head_tile),
+        lg, stage.part, ci(c.vocab), ci(head_kcov), ci(rows), ci(head_tile),
     });
     // 3. the row's list, of the tiles' lists
     try launch(s, h.rank_merge, .{ @intCast(rows), 1, 1 }, 256, @intCast(headSlots(c) * 8), .{
-        h.est.part, h.est.ids, ci(tiles), ci(rows), ci(head_kcov), ci(headSlots(c)),
+        stage.part, stage.ids, ci(tiles), ci(rows), ci(head_kcov), ci(headSlots(c)),
     });
     // 4. the exact scores: one thread an (id, row), ascending K, one fp32 accumulator
     const n = rows * head_kcov;
     try launch(s, h.rescore, .{ @intCast((n + 127) / 128), 1, 1 }, 128, 0, .{
-        h.est.ids, x, s.target.head, h.est.resc, ci(n), ci(head_kcov), ci(c.hidden),
+        stage.ids, x, s.target.head, stage.resc, ci(n), ci(head_kcov), ci(c.hidden),
     });
     // 5. the top `topk` of them, into the selector's tables
     try launch(s, h.rescore_top, .{ @intCast(rows), 1, 1 }, 32, @intCast(head_kcov * 8), .{
-        h.est.resc, h.est.ids, ids, val, ci(head_kcov), ci(c.topk),
+        stage.resc, stage.ids, ids, val, ci(head_kcov), ci(c.topk),
     });
     try dumpHead(s, x, lg, rows);
-    try dumpFp8Head(s, h, rows, ids, val);
+    try dumpFp8Head(s, h, rows, stage, ids, val);
 }
 
 /// `TF_FLASHNEXT_HEAD_DUMP=<dir>`: what the fp8 head hands the selector (`ids`, `val`) and what it
 /// rescored (`h.est.ids`, `h.est.resc`), so a served round's head output can be checked against an
 /// exact bf16 dot of the same `head_in.bf16` rows. Overwrites every round; pair it with `LG_DUMP`.
-fn dumpFp8Head(s: *Draft, h: *HeadFp8, rows: usize, ids: u64, val: u64) !void {
+fn dumpFp8Head(s: *Draft, h: *HeadFp8, rows: usize, stage: HeadStage, ids: u64, val: u64) !void {
     const c = s.c;
     const p = std.c.getenv("TF_FLASHNEXT_HEAD_DUMP") orelse return;
     try s.stream.synchronize();
@@ -1928,7 +2314,7 @@ fn dumpFp8Head(s: *Draft, h: *HeadFp8, rows: usize, ids: u64, val: u64) !void {
     const nc = rows * head_kcov;
     const rb = try s.gpa.alloc(u8, nc * 4);
     defer s.gpa.free(rb);
-    try cuda.memory.download(s.d, h.est.ids, rb);
+    try cuda.memory.download(s.d, stage.ids, rb);
     try std.Io.Dir.cwd().writeFile(s.io, .{
         .sub_path = try std.fmt.bufPrint(&nb, "{s}/rank_ids.u32", .{dir}),
         .data = rb,

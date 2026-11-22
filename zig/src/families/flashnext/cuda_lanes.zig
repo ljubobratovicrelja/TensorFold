@@ -256,6 +256,26 @@ pub fn Namespace(comptime Tri: type) type {
                 return d.hooks(hk, s);
             }
 
+            /// `hk` with one tap destination a stream in `group`, in the order a shared pass runs them:
+            /// that stream's own ring, the position its first row is written at, and the rows this pass
+            /// writes for it — the same three facts `tapHooks` gives the lone path, seen per lane. A group
+            /// whose first stream has no drafter state comes back untouched (`n_taps == 0`), so its pass
+            /// taps no ring at all: the coverage miss the drafter reports by name, not a write into another
+            /// stream's ring.
+            pub fn tapGroup(self: *Cuda, hk: bt.Hooks, group: []const *lanes.Stream, rows: []const usize) !bt.Hooks {
+                const d = self.drafter orelse return hk;
+                if (group.len == 0 or group.len != rows.len) return hk;
+                if (group.len > bt.tap_lanes_max) return error.TapLaneCountMismatch;
+                var out = d.hooks(hk, group[0]);
+                if (out.n_taps == 0) return hk;
+                for (group, rows, 0..) |s, r, i| {
+                    const l = try self.lane(s);
+                    out.tap_lanes[i] = d.dest(s, l.seq.fed, r);
+                    out.n_tap_lanes += 1;
+                }
+                return out;
+            }
+
             /// `ops()` with the stream's taps: its window's rows are the rows a drafter's next round reads.
             pub fn opsTapped(self: *Cuda, s: *lanes.Stream) Ops {
                 var o = self.ops();
@@ -347,7 +367,13 @@ pub fn Namespace(comptime Tri: type) type {
                     // the load-time sweep's table prices one stream's own verify pass, which is how a
                     // drafted window runs here (cuda_lanes_verify.zig holds a drafter's round to one
                     // window a pass), so it is reported as a lone stream's cost: no shared round's
-                    // forward was measured and none is claimed
+                    // forward was measured and none is claimed.
+                    //
+                    // The drafter's pass is a separate table and is no longer lone: the drafter times
+                    // itself at 1, 2 and 4 streams (`cuda_drafter2.zig`'s `hold_streams`) and reports the
+                    // arm the process is in. `window_costs_lone` below says only that the *target's*
+                    // forward was timed at one stream; the drafting side is priced from measurement at
+                    // the counts the sweep timed, and the core still extrapolates past 4.
                     .window_costs = self.costs[0..self.n_costs],
                     .lane_costs = self.costs[0..self.n_costs],
                     .window_costs_lone = true,
@@ -616,20 +642,32 @@ pub fn Namespace(comptime Tri: type) type {
                 if (w.tokens.len > 0) @memcpy(o.drafts[0..w.tokens.len], w.tokens);
             }
             const env_rows = try @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows);
-            // a shared verify writes no tap ring (one pass, many lanes: `Pass.tapRingWrite` refuses it), so
-            // with --drafter each drafted window runs as its own pass and keeps its lane's rows. The cost
-            // is the batching a drafted verify would have had; the alternative is a round drafted from
-            // another stream's taps.
-            const cap = if (self.drafter != null) 1 else @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
+            // A shared verify writes a ring a lane through `Hooks.tap_lanes` (`Pass.tapRingWrite`'s
+            // per-lane path), so a drafting round batches like any other and the cap is the pass's row cap.
+            // `TF_FLASHNEXT_WINDOW_ROWS=1` is the control arm: it puts every window back on its own pass,
+            // which is what a drafting round was before the destination table existed.
+            const cap = @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
             try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap);
             if (timing) tA = nowNs();
             var at: usize = 0;
             while (at < plain) : (at += round_streams) {
                 const n = @min(round_streams, plain - at);
-                // a lone lane's round writes its own tap row; a shared one cannot (one ring a pass)
-                const tap: bt.Hooks = if (n == 1) self.tapHooks(.{}, windows[at_window[at]].stream) else .{};
+                // a lone lane's round writes its own tap row; a shared one writes a row a lane, each into
+                // that lane's own ring, once the hook carries a destination for every sequence in the pass
+                var tap: bt.Hooks = .{};
+                if (self.ranks == null) {
+                    var g: [round_streams]*lanes.Stream = undefined;
+                    var rr: [round_streams]usize = @splat(1); // a plain round is one row a lane
+                    for (0..n) |i| g[i] = windows[at_window[at + i]].stream;
+                    tap = try self.tapGroup(.{}, g[0..n], rr[0..n]);
+                }
                 if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr, tap);
-                if (n == 1) if (self.drafter) |draft2| draft2.note(windows[at_window[at]].stream, seqs[at].fed - 1, seqs[at].fed);
+                if (tap.n_tap_lanes > 0) if (self.drafter) |dr| for (0..n) |i| {
+                    // the row this pass wrote for that lane is the one at the fed it started at: `round`
+                    // moves `fed` by one, so the span reads [fed - 1, fed) after it
+                    const q = seqs[at + i];
+                    dr.note(windows[at_window[at + i]].stream, q.fed - 1, q.fed);
+                };
             }
             for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
             if (timing) {
