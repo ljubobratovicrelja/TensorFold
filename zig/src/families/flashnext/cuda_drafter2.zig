@@ -8,12 +8,14 @@
 //! Three things about the seam are worth stating, because each one is a way to draft plausible
 //! tokens from the wrong rows:
 //!
-//! * **The ring is per stream, and the pass writes one ring.** `Hooks.tap_ring` is a single device
-//!   pointer, so a pass that carries lanes (a shared verify, a shared round) has no per-lane ring to
-//!   write into and `tapRingWrite` refuses it (`error.TapRingSharedRound`). A stream's rows therefore
-//!   arrive from its own single-stream passes; `absorb` refuses a buffer that is not the lane's own
-//!   ring (`error.TapRingNotPerLane`), and `hold` refuses a prefix whose rows that ring never got
-//!   (`error.DraftTapNotWritten`).
+//! * **The ring is per stream.** A one-lane pass writes it through `Hooks.tap_ring`; a shared pass
+//!   writes it through the per-lane destination table `Hooks.tap_lanes` — one entry a lane, its ring,
+//!   the position its first row is written at, and the rows the pass writes for it — which is what
+//!   allows a shared verify to batch a drafting round at all. `absorb` still refuses a buffer that is
+//!   not the lane's own ring (`error.TapRingNotPerLane`), and `hold` a prefix whose rows that ring never
+//!   got (`error.DraftTapNotWritten`). A shared pass whose hook carries no table is still refused
+//!   (`error.TapRingSharedRound`): with one ring it would write every lane's rows into the same one, and
+//!   the drafter would read another stream's taps with no error to show it.
 //!
 //! * **A round's prefix is a span, not a buffer.** A round at anchor `a` reads positions
 //!   `[max(0, a + 1 - window), a]` — the same span `cuda_draft2_check.zig` builds out of a capture.
@@ -51,6 +53,7 @@ const fwd = @import("cuda_draft2_fwd.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
+const HoldCost = lanes.hold_price.HoldCost;
 
 /// The weights' precision, re-exported from the forward (`bf16` as published, or weight-only fp8).
 pub const Precision = fwd.Precision;
@@ -67,6 +70,22 @@ pub const depth = fwd.block - 1;
 pub const default_window: usize = 2048;
 /// Lanes one `hold` takes at most: a round's streams (`cuda_lanes.zig`'s `round_streams`).
 pub const max_round: usize = 32;
+
+/// The stream counts the load sweep times a hold pass at: the lone round and the lane counts a served
+/// round reaches here. `core/lanes/hold_price.zig` interpolates between the timed counts and
+/// extrapolates linearly past the widest, so a count missing from the table is priced as
+/// `streams x lone`. That is exactly the serial arm (`holdFn` runs one `draft` call a block) and
+/// exactly wrong for the batched one (`S * block` rows share the row-wise stages), so both arms are
+/// timed at these counts and `facts` reports the arm the process is in.
+pub const hold_streams = [_]usize{ 1, 2, 4 };
+/// The widest group the sweep assembles, so the state, round and out arrays hold a whole group.
+/// `hold_streams.len` is the number of *counts*, not the largest one: a group of 4 needs 4 states.
+pub const hold_group = 4;
+/// Untimed passes each count runs first — the first at a width may grow the batch's booking, which
+/// allocates and synchronizes — then timed ones, the fastest of which stands. The same protocol as
+/// `cuda_window_costs.zig`'s sweep, so the rule reads the two tables the same way.
+pub const hold_warm = 2;
+pub const hold_reps = 3;
 
 /// A round's prefix: positions [lo, lo + len), ending on the position *before* the anchor's own row.
 pub const Span = struct {
@@ -202,6 +221,10 @@ pub fn roundRefusal(sp: Span, low: u64, written: u64, covered: u64, anchor: u64,
 /// Why a round's lanes cannot share one `hold`: their prefixes must be the same span. A lane at
 /// another position read another stream's rows out of a pass that tapped one ring, and drafting from
 /// those would be wrong in a way no acceptance rate would name.
+///
+/// This is the unbatched contract. `holdBatch` does not use it: each lane's rows are its own ring's
+/// (`TapRingNotPerLane`), so a batched round addresses `S` states, not one shared span — the spans may
+/// differ, and the check that matters per lane is `roundRefusal`.
 pub fn sharedRefusal(spans: []const Span) ?anyerror {
     if (spans.len == 0) return error.DraftNoLanes;
     for (spans[1..]) |sp| if (sp.lo != spans[0].lo or sp.len != spans[0].len) return error.DraftSharedSpanMismatch;
@@ -285,6 +308,12 @@ pub const Draft2 = struct {
     /// the marginal step (`step_ms`, `forward(rows) + step_ms x drafts`'s) is therefore 0.
     draft_ms: f64 = 1.0,
     step_ms: f64 = 0.0,
+    /// The hold pass timed at load by `measure`: one entry per stream count in `hold_streams`, at the
+    /// block depth, one table per arm. `facts` reports the arm the process is in. There is no entry at
+    /// a depth below the block because the pass cannot run one — see `measure`.
+    hold_batched: [hold_streams.len]HoldCost = @splat(.{ .streams = 0, .depth = 0, .ms = 0.0 }),
+    hold_serial: [hold_streams.len]HoldCost = @splat(.{ .streams = 0, .depth = 0, .ms = 0.0 }),
+    hold_n: usize = 0,
     /// The basis this drafter's ring records, read from `TF_FLASHNEXT_TAP_SOURCE` once at `init`
     /// (`tapring.sourceFromEnv`, which falls back to `fwd.tap_source`). `fwd.tap_source` is a comptime
     /// constant, so it cannot carry the override; reading the environment here is what makes the
@@ -410,12 +439,24 @@ pub const Draft2 = struct {
         // batched is false on purpose: a round's lanes each draft on their own state, one round at a
         // time, because a round rewrites its stream's whole prefix — batching them would be a second
         // frame, not a wider one.
+        //
+        // `TF_FLASHNEXT_DRAFT_BATCH=1` is the exception, read per call so one binary serves both arms:
+        // the round then takes `items.len` blocks in one call, each block still on its own state, so the
+        // call really is a wider frame and the depth planner prices it as one. Without the flag this is
+        // the shipped shape, `hold` one lane at a time.
         return .{
             .depth = @intCast(depth),
             .step_ms = self.step_ms,
             .draft_ms = self.draft_ms,
             .plain_guard = true,
-            .batched = false,
+            .batched = fwd.batchFromEnv(),
+            // the hold pass timed at load, for the arm this call is in: the batched counts when
+            // `TF_FLASHNEXT_DRAFT_BATCH=1`, the serial counts otherwise. One entry per stream count at
+            // `depth`, because the pass runs the whole block at any depth the round verifies; the core
+            // reads a single depth entry as flat, so the table prices a wide round from measurement
+            // instead of from `streams x lone`. Empty when the sweep was held to the lone pass, which
+            // leaves the core its extrapolation.
+            .hold_costs = if (holdWanted()) self.holdTable(fwd.batchFromEnv()) else &.{},
             // saturating rather than erroring: a facts() has no error to give, and an overflow here is
             // a dimension no GPU could hold (the four buffers are each a window's rows)
             .stream_bytes = self.ringBytes() +| self.ctxBytes() +| (fwd.Draft.stateBytes(self.fwd.c) catch 0),
@@ -477,6 +518,15 @@ pub const Draft2 = struct {
         return out;
     }
 
+    /// A shared pass's tap destination for one stream: its own ring, the position the pass writes its
+    /// first row at, and the rows it writes for it. The drafter knows the ring; the caller's lane view
+    /// knows the position and rows. A stream with no state gets a zero ring, which `Pass.tapRingWrite`
+    /// refuses by name rather than writing another stream's rows into the ring it did name.
+    pub fn dest(self: *Self, s: *Stream, pos: usize, rows: usize) batch.TapDest {
+        const st = self.states.get(s) orelse return .{};
+        return .{ .ring = st.ring.ptr, .pos = pos, .rows = rows };
+    }
+
     /// A stream's ring and the positions it holds, for the backend's `features`.
     pub fn state(self: *Self, s: *Stream) ?*State {
         return self.states.get(s);
@@ -525,8 +575,47 @@ pub const Draft2 = struct {
             if (it.lanes != null) return error.DraftTreesUnsupported;
             spans[i] = span(it.position - 1, self.fwd.c.window);
         }
+        // `TF_FLASHNEXT_DRAFT_BATCH=1`: one call drafts its lanes as one batch of blocks. Read per call
+        // so one binary serves both arms of the A/B — without it this is the shipped serial path.
+        if (fwd.batchFromEnv() and items.len > 1) return self.holdBatch(items, spans[0..items.len]);
         if (sharedRefusal(spans[0..items.len])) |e| return e;
         for (items, spans[0..items.len]) |it, sp| try self.round(it, sp);
+    }
+
+    /// One call, `items.len` blocks: the per-lane checks and the prefix gather are `round`'s exactly,
+    /// then one batched forward addresses `items.len` states instead of running `round` that many times.
+    /// Groups of `fwd.max_batch` keep a wider round inside the batch's row cap.
+    fn holdBatch(self: *Self, items: []const dr.Hold, spans: []const Span) anyerror!void {
+        const rows = self.ringRows();
+        var group: [fwd.max_batch]*fwd.State = undefined;
+        var lane: [fwd.max_batch]*State = undefined;
+        var rounds: [fwd.max_batch]fwd.Round = undefined;
+        var outs: [fwd.max_batch][]u32 = undefined;
+        var start: usize = 0;
+        while (start < items.len) {
+            const n = @min(fwd.max_batch, items.len - start);
+            for (0..n) |j| {
+                const i = start + j;
+                const st = self.states.get(items[i].stream) orelse return error.UnknownStream;
+                const anchor = items[i].position - 1;
+                const sp = spans[i];
+                if (roundRefusal(sp, st.low(rows), st.written, st.covered, anchor, rows)) |e| {
+                    std.log.err("draft2 round refused ({s}): span [{d},{d}) low {d} written {d} covered {d} anchor {d} rows {d}", .{
+                        @errorName(e), sp.lo, sp.lo + sp.len, st.low(rows), st.written, st.covered, anchor, rows,
+                    });
+                    return e;
+                }
+                if (skipped(st.st.end, anchor)) self.fwd.invalidate(&st.st);
+                const ctx = try self.gather(st, sp);
+                rounds[j] = .{ .ctx = ctx, .ctx_len = sp.len, .anchor = items[i].pending, .position = anchor };
+                outs[j] = st.held[0..depth];
+                group[j] = &st.st;
+                lane[j] = st;
+            }
+            try self.fwd.draftBatch(group[0..n], rounds[0..n], outs[0..n]);
+            for (0..n) |j| lane[j].held_n = depth;
+            start += n;
+        }
     }
 
     /// One stream's block: the prefix from its ring, then the drafter's round.
@@ -633,39 +722,135 @@ pub const Draft2 = struct {
         return st;
     }
 
-    /// Time one real round — a full window's prefix against zeroed taps — so the depth rule prices a
-    /// draft instead of a guess. The tokens are not read; nothing here is a correctness check.
+    /// A sweep state is the drafter's own `create`, so it goes the same way it came.
+    fn release(self: *Self, st: *State) void {
+        st.deinit();
+        self.gpa.destroy(st);
+    }
+
+    /// Time the drafter's hold pass at the counts `hold_streams` names, both arms, so a wide round is
+    /// priced from measurement rather than from `streams x lone`. The states are the drafter's own
+    /// (`create`), the round is the same round every time, and the tokens are not read: nothing here is a
+    /// correctness check.
+    ///
+    /// The depth axis cannot be measured, and that is the result rather than a missing column: `draft`
+    /// and `draftBatch` both require `out.len == block - 1` exactly (`error.BadProposalCount`), so the
+    /// pass always runs the whole block whatever depth the round verifies. The table carries one depth
+    /// per stream count — `depth`, the block — and `holdMs` reads a single depth entry as flat, which is
+    /// the right shape for a fixed-forward drafter: the cost of a hold does not move with how many of its
+    /// proposals the target keeps. A depth curve would need a partial block, and this engine never builds
+    /// one.
+    ///
+    /// Two known biases, stated because the table is consumed as an absolute price:
+    /// * a round that repeats at the same position re-fuses its whole window — `fuseFrom` returns `lo`
+    ///   when the span does not extend past `fused_end` — so every timed pass here carries a full-window
+    ///   fuse a block, while a served decode round fuses only the rows its span is missing. This is the
+    ///   same bias the lone `draft_ms` measurement has had; the sub-linear shape across counts is what the
+    ///   rule is missing, and it is not affected by the constant term.
+    /// * the bracket covers the forward's kernels only, as the window sweep's does: `hold`'s per-lane
+    ///   `gather` copies (the ring when the span wraps) are left out.
     fn measure(self: *Self) !void {
-        const st = try self.create();
-        defer {
-            st.deinit();
-            self.gpa.destroy(st);
-        }
         const w = self.fwd.c.window;
-        var out: [depth]u32 = @splat(0);
-        var quickest: f64 = std.math.inf(f64);
-        for (0..8) |i| {
-            st.st.end = 0;
-            try self.stream.synchronize();
-            const t0 = std.Io.Clock.awake.now(self.io);
+        var states: [hold_group]*State = undefined;
+        var group: [hold_group]*fwd.State = undefined;
+        var made: usize = 0;
+        var rounds: [hold_group]fwd.Round = undefined;
+        defer for (states[0..made]) |st| self.release(st);
+        for (0..hold_group) |i| {
+            const st = try self.create();
+            states[i] = st;
+            group[i] = &st.st; // the forward's own state, as `holdBatch` hands it
+            made += 1;
             // a full window of context needs a block at least that far into the sequence: the prefix is
             // [position - ctx_len, position), so a block at position `w` is the youngest one that can
             // carry the whole window
-            try self.fwd.draft(&st.st, .{ .ctx = st.ctx.ptr, .ctx_len = w, .anchor = 0, .position = @intCast(w) }, out[0..depth]);
-            // a wall-clock read right after an async launch measures the enqueue, not the work: wait
-            // for the round's kernels, or draft_ms calibrates to ~0 and the depth rule misprices every
-            // drafted round for the server's lifetime.
-            try self.stream.synchronize();
-            const ns: f64 = @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds());
-            // the first rounds pay the driver's stalls, which no later round does
-            if (i >= 2) quickest = @min(quickest, ns / 1e6);
+            rounds[i] = .{ .ctx = st.ctx.ptr, .ctx_len = w, .anchor = 0, .position = @intCast(w) };
         }
-        if (std.math.isFinite(quickest)) {
-            // the fixed forward runs the whole block whatever depth the target verifies: the round's
-            // cost is the round, and a further draft beyond the one at hand costs nothing more
-            self.draft_ms = quickest;
+        var held: [hold_group][depth]u32 = undefined;
+        var outs: [hold_group][]u32 = undefined;
+        for (&held, 0..) |*row, i| {
+            row.* = @splat(0);
+            outs[i] = row;
+        }
+
+        var quickest: ?f64 = null;
+        const wanted = holdWanted();
+        for (hold_streams) |S| {
+            if (!wanted and S > 1) continue; // the switch keeps the lone pass and no table
+            const grp = group[0..S];
+            const rs = rounds[0..S];
+            const os = outs[0..S];
+            const batched = try timed(self, grp, rs, os, true);
+            const serial = try timed(self, grp, rs, os, false);
+            if (!std.math.isFinite(batched) or batched <= 0) return error.InvalidHoldMeasurement;
+            if (!std.math.isFinite(serial) or serial <= 0) return error.InvalidHoldMeasurement;
+            self.hold_batched[self.hold_n] = .{ .streams = @intCast(S), .depth = depth, .ms = batched };
+            self.hold_serial[self.hold_n] = .{ .streams = @intCast(S), .depth = depth, .ms = serial };
+            self.hold_n += 1;
+            std.log.info("flashnext: hold cost measured, {d} streams at depth {d}: batched {d:.2} ms, serial {d:.2} ms", .{ S, depth, batched, serial });
+            if (S == 1) quickest = batched; // one stream: the two arms are the same call
+        }
+        // the fixed forward runs the whole block whatever depth the target verifies: the round's cost is
+        // the round, and a further draft beyond the one at hand costs nothing more
+        if (quickest) |q| {
+            self.draft_ms = q;
             self.step_ms = 0.0;
         }
+        if (self.fwd.timing) std.log.warn("flashnext: the hold sweep ran with TF_DRAFT2_TIME on, so each bracket includes the stage syncs", .{});
+        if (wanted and self.hold_n == hold_streams.len) {
+            std.log.info("flashnext: hold pass timed at load, streams {s}: batched {d:.2} {d:.2} {d:.2} ms, serial {d:.2} {d:.2} {d:.2} ms, one depth ({d}: the pass runs the whole block), {d} warm + {d} timed a count, fastest stands", .{
+                "1, 2, 4",
+                self.hold_batched[0].ms, self.hold_batched[1].ms, self.hold_batched[2].ms,
+                self.hold_serial[0].ms, self.hold_serial[1].ms, self.hold_serial[2].ms,
+                depth, hold_warm, hold_reps,
+            });
+        }
+    }
+
+    /// `hold_warm` untimed passes a count, then `hold_reps` timed ones, the fastest of which stands. The
+    /// clock opens after the queue has drained and closes after the stream has run the work, so the
+    /// bracket holds the work and not the enqueue (`cuda_window_costs.zig`'s reason).
+    fn timed(self: *Self, group: []const *fwd.State, rounds: []const fwd.Round, outs: []const []u32, batched: bool) !f64 {
+        for (0..hold_warm) |_| try once(self, group, rounds, outs, batched);
+        var quickest: f64 = std.math.inf(f64);
+        for (0..hold_reps) |_| {
+            try self.stream.synchronize();
+            const t0 = std.Io.Clock.awake.now(self.io);
+            try once(self, group, rounds, outs, batched);
+            try self.stream.synchronize();
+            const ns: f64 = @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds());
+            quickest = @min(quickest, ns / 1e6);
+        }
+        return quickest;
+    }
+
+    /// One pass as the served round runs it: `draftBatch` over the group is the batched arm, `group.len`
+    /// separate `draft` calls is the arm `TF_FLASHNEXT_DRAFT_BATCH` does not run. The block-end watermark
+    /// is cleared per pass, as the lone measurement always has, so a repeat at the same position is not
+    /// read as a position drop.
+    fn once(self: *Self, group: []const *fwd.State, rounds: []const fwd.Round, outs: []const []u32, batched: bool) !void {
+        for (group) |st| st.end = 0;
+        if (batched) return self.fwd.draftBatch(group, rounds, outs);
+        for (group, rounds, outs) |st, r, o| try self.fwd.draft(st, r, o);
+    }
+
+    /// Whether the multi-stream counts are timed and reported. `TF_FLASHNEXT_HOLD_COSTS=0` keeps the core's
+    /// `streams x lone` extrapolation in the same build — the lone pass is still timed, because
+    /// `draft_ms` is read from it — so the table's effect can be measured against its absence, as
+    /// `TF_FLASHNEXT_WINDOW_COSTS=0` does for the window sweep. An unregistered name needs no row in
+    /// `platform/environment.zig`; a malformed value means "on".
+    fn holdWanted() bool {
+        const raw = std.c.getenv("TF_FLASHNEXT_HOLD_COSTS") orelse return true;
+        return !(raw[0] == '0' and raw[1] == 0);
+    }
+
+    /// The table for the arm the process is in: the batched counts when `TF_FLASHNEXT_DRAFT_BATCH=1`, the
+    /// serial counts otherwise. Empty when the switch held the sweep to the lone pass, which leaves the
+    /// core its extrapolation (`factsFn` is where that gate reads).
+    fn holdTable(self: *const Self, batched: bool) []const HoldCost {
+        if (self.hold_n == 0) return &.{};
+        const table = if (batched) &self.hold_batched else &self.hold_serial;
+        return table[0..self.hold_n];
     }
 };
 
@@ -855,4 +1040,47 @@ test "the tap ring's bytes are one stream's fixed cost, and the drafter's are ac
     try std.testing.expectEqual(@as(usize, 52_428_800), default_window * 5 * fwd.hidden * 2);
     // the span a full ring serves is the window's, never the ring's
     try std.testing.expect(span(1_000_000, default_window).len <= rows);
+}
+
+test "the hold table the sweep writes prices a wide round from the timed counts, not from a lone one" {
+    const holdMs = lanes.hold_price.holdMs;
+    var d: Draft2 = undefined;
+    d.hold_n = 2;
+    d.hold_batched[0] = .{ .streams = 1, .depth = depth, .ms = 6.0 };
+    d.hold_batched[1] = .{ .streams = 4, .depth = depth, .ms = 13.0 }; // sub-linear: the row-wise stages are shared
+    d.hold_serial[0] = .{ .streams = 1, .depth = depth, .ms = 6.0 };
+    d.hold_serial[1] = .{ .streams = 4, .depth = depth, .ms = 24.0 }; // exactly 4 x lone, which is the core's extrapolation
+    // the arm the process is in decides which table `facts` reports
+    try std.testing.expectEqual(@as(usize, 2), d.holdTable(true).len);
+    try std.testing.expectApproxEqAbs(@as(f64, 13.0), d.holdTable(true)[1].ms, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 24.0), d.holdTable(false)[1].ms, 1e-12);
+    // flat over depth: the forward runs the whole block at any depth the rule asks about, so the depth
+    // the sweep wrote is the only depth it can write
+    for ([_]i64{ 1, 3, 4, 7 }) |k| {
+        try std.testing.expectApproxEqAbs(@as(f64, 6.0), holdMs(d.holdTable(true), 1, k), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 13.0), holdMs(d.holdTable(true), 4, k), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 24.0), holdMs(d.holdTable(false), 4, k), 1e-12);
+    }
+    // past the widest timed count the core extrapolates by the slope below it — the reason the sweep has
+    // to reach the lane counts a served round takes
+    try std.testing.expectApproxEqAbs(@as(f64, 13.0 + 7.0 / 3.0), holdMs(d.holdTable(true), 5, 3), 1e-12);
+    try std.testing.expect(hold_streams[0] == 1 and hold_streams[2] == 4);
+}
+
+test "the table the load sweep measured prices a 4-lane round below the 4 x lone extrapolation" {
+    const holdMs = lanes.hold_price.holdMs;
+    // the run's rows, `runs/dflash2/2026-11-22-ml5-hold-costs/{table,A_table_on}/boot.log` (head fp8 on,
+    // batched arm, the depth the sweep can write): 232.52 / 329.16 / 652.65 ms at 1 / 2 / 4 streams.
+    var d: Draft2 = undefined;
+    d.hold_n = 3;
+    d.hold_batched[0] = .{ .streams = 1, .depth = depth, .ms = 232.52 };
+    d.hold_batched[1] = .{ .streams = 2, .depth = depth, .ms = 329.16 };
+    d.hold_batched[2] = .{ .streams = 4, .depth = depth, .ms = 652.65 };
+    const table = d.holdTable(true);
+    try std.testing.expectApproxEqAbs(@as(f64, 652.65), holdMs(table, 4, depth), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0 * 232.52), holdMs(&.{table[0]}, 4, depth), 1e-12); // the parent's table: one row
+    try std.testing.expectApproxEqAbs(@as(f64, 329.16), holdMs(table, 2, depth), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 * 232.52), holdMs(&.{table[0]}, 2, depth), 1e-12);
+    // the price the rule sees at 4 lanes falls by 277.43 ms, 30%; at 2 lanes by 135.88 ms, 29%
+    try std.testing.expectApproxEqAbs(@as(f64, 277.43), holdMs(&.{table[0]}, 4, depth) - holdMs(table, 4, depth), 0.01);
 }

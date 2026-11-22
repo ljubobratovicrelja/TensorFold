@@ -68,7 +68,12 @@ pub fn putLane(tab: []u8, i: usize, row0: usize, pos: usize, rows: usize) void {
 pub fn useAttn(pass: anytype, n: usize) bool {
     if (comptime !@hasDecl(@TypeOf(pass.tri), "lanesGlue")) return false;
     if (!attnLanesOn() or pass.lanes.len < 2 or pass.lanes.len > lanes_n or n > att_rows) return false;
-    if (wt.index_heads != 4 or pass.tri.lanesGlue() == null) return false;
+    if (wt.index_heads != 4) return false;
+    const g = pass.tri.lanesGlue() orelse return false;
+    // A lane's attention stages bf16 rows into its own caches (`attnPrepLanes`, `attnChunksLanes`),
+    // and an fp8 cache has no lanes kernel: refuse the shared launch here, where the round falls back
+    // to attention a lane at a time, instead of failing every multi-lane round at the launch.
+    if (g.kv8) return false;
     // its launches take the whole layer's heads; a rank's half under the head split goes lane by lane
     if (!pass.m.layers[0].heads.eql(.full)) return false;
     for (pass.lanes) |l| {

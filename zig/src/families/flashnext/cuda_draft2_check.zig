@@ -587,6 +587,99 @@ pub fn runFixtureAt(
         }
         if (distinct < 2) std.log.warn("draftfix: the walk is degenerate ({d} distinct ids)", .{distinct});
     }
+
+    // 8. the batch gate (`TF_FLASHNEXT_DRAFT_CHECK_BATCH=<S>`, 2..8): the same fixture rows, run one
+    // block at a time and then as a batch of `S`, on fresh states so both arms start cold. The row-wise
+    // kernels are bit-identical a row at a time, but the block attention and the selector's walk are
+    // per block, so this is a measurement rather than an argument: the count of blocks whose proposal
+    // lists match is the gate, and the positions are the fixture's own ring, walked backwards from the
+    // capture's last row so every anchor is a real fixture token.
+    if (batchGateWidth()) |S| {
+        const rows = block - 1;
+        var pos: [fwd.max_batch]usize = undefined;
+        var len: [fwd.max_batch]usize = undefined;
+        var total_rows: usize = 0;
+        for (0..S) |i| {
+            const pidx = fx.pos_end - 1 - i;
+            if (pidx < block) return error.FixturePositionPastIds;
+            pos[i] = pidx;
+            len[i] = @min(win, pidx);
+            total_rows += len[i];
+        }
+        var ctxb = try cuda.DeviceBuffer.alloc(driver, total_rows * fx.row_bytes);
+        defer ctxb.free();
+
+        // the same rows, gathered per block into its own region
+        var gather_host = try gpa.alloc(u8, total_rows * fx.row_bytes);
+        defer gpa.free(gather_host);
+        var off: usize = 0;
+        var base: [fwd.max_batch]usize = undefined;
+        for (0..S) |i| {
+            base[i] = off;
+            const lo = pos[i] - len[i];
+            for (0..len[i]) |idx| {
+                const slot = (lo + idx) % fx.rows;
+                @memcpy(gather_host[(off + idx) * fx.row_bytes ..][0..fx.row_bytes], fx.ring[slot * fx.row_bytes ..][0..fx.row_bytes]);
+            }
+            off += len[i];
+        }
+        try ctxb.upload(0, gather_host[0 .. total_rows * fx.row_bytes]);
+
+        var propA: [fwd.max_batch][7]u32 = @splat(@splat(0));
+        var propB: [fwd.max_batch][7]u32 = @splat(@splat(0));
+        var rounds: [fwd.max_batch]fwd.Round = undefined;
+        var outs: [fwd.max_batch][]u32 = undefined;
+        for (0..S) |i| {
+            rounds[i] = .{ .ctx = ctxb.ptr + base[i] * fx.row_bytes, .ctx_len = len[i], .anchor = fx.ids[pos[i]], .position = pos[i] };
+            outs[i] = propB[i][0..rows];
+        }
+
+        var sa: [fwd.max_batch]fwd.State = undefined;
+        var pa: [fwd.max_batch]*fwd.State = undefined;
+        for (0..S) |i| {
+            sa[i] = try d.create();
+            pa[i] = &sa[i];
+        }
+        defer for (0..S) |i| pa[i].deinit();
+        const t_single = nowNs(io);
+        for (0..S) |i| try d.draft(pa[i], rounds[i], &propA[i]);
+        try d.stream.synchronize();
+        const ms_single = @as(f64, @floatFromInt(nowNs(io) - t_single)) / 1e6;
+
+        var sb: [fwd.max_batch]fwd.State = undefined;
+        var pb: [fwd.max_batch]*fwd.State = undefined;
+        for (0..S) |i| {
+            sb[i] = try d.create();
+            pb[i] = &sb[i];
+        }
+        defer for (0..S) |i| pb[i].deinit();
+        // the batch path's first call books its buffers, so warm it once and then time the second:
+        // both arms are timed in the same warm session, and the cold booking is not in the number
+        try d.draftBatch(pb[0..S], rounds[0..S], outs[0..S]);
+        const t0 = nowNs(io);
+        try d.draftBatch(pb[0..S], rounds[0..S], outs[0..S]);
+        try d.stream.synchronize();
+        const ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
+
+        var same: usize = 0;
+        for (0..S) |i| {
+            if (std.mem.eql(u32, propA[i][0..rows], propB[i][0..rows])) same += 1;
+        }
+        std.log.info("draftbatch: S {d} blocks on the same fixture rows, identical {d}/{d}, one-at-a-time {d:.2} ms, batched {d:.2} ms", .{ S, same, S, ms_single, ms });
+        for (0..S) |i| {
+            std.log.info("draftbatch: block {d} position {d} ctx {d} alone {any} batched {any}", .{ i, pos[i], len[i], propA[i][0..rows], propB[i][0..rows] });
+        }
+    }
+}
+
+/// `TF_FLASHNEXT_DRAFT_CHECK_BATCH=<S>`: the batch gate's width, or null when it is not asked for. A
+/// value outside 2..8 is not an error — the gate is a measurement, and a typo should not fail a run.
+fn batchGateWidth() ?usize {
+    const p = std.c.getenv("TF_FLASHNEXT_DRAFT_CHECK_BATCH") orelse return null;
+    const v = std.mem.span(p);
+    const S = std.fmt.parseInt(usize, v, 10) catch return null;
+    if (S < 2 or S > fwd.max_batch) return null;
+    return S;
 }
 
 /// The selector's scores for the predecessors the walk actually took, recomputed on the host from
