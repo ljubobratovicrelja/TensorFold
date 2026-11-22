@@ -313,7 +313,11 @@ pub fn Ops(comptime Tri: type) type {
         }
 
         /// Several streams' windows in one forward, each left as its `verify` leaves it; `out` takes all rows' scores.
-        pub fn verifyMany(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64) !void {
+        /// `tap` is the pass's tap hook: either one ring (the one-lane path, `o.tap`) or, for a shared
+        /// pass that can write a ring a lane, the caller's per-lane destination table — `windows()` puts it
+        /// into the pass's hooks, and `Pass.tapRingWrite` copies each lane's rows into its own ring. An
+        /// empty hook taps nothing.
+        pub fn verifyMany(o: Self, seqs: []const *prompt.Seq, ds: []const *Draft, idss: []const []const u32, out: u64, tap: batch.Hooks) !void {
             if (o.main != null) return error.UnsupportedRankOperation;
             // every window refused before any stream's state moves
             for (seqs, idss, ds) |seq, ids, d| {
@@ -335,7 +339,7 @@ pub fn Ops(comptime Tri: type) type {
                 if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
                 w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
             }
-            try o.e.windows(Tri, o.tri, wins, out);
+            try o.e.windows(Tri, o.tri, wins, out, tap);
             var row0: usize = 0;
             for (ds, idss, wins) |d, ids, w| {
                 const keeps = w.keep != null;

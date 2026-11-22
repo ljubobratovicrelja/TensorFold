@@ -488,10 +488,12 @@ pub const Engine = struct {
     pub const windows = @import("cuda_prompt_windows.zig").windows;
 
     /// One decode round: each of `seqs` takes its token of `ids` in one batched pass; scores as if alone.
-    /// One decode round over `seqs`. `hk` carries a drafter's tap hooks, and only a single-lane round
-    /// may use them: `Pass.tapRingWrite` writes one ring, so a shared round has no per-lane ring to fill.
+    /// One decode round over `seqs`. `hk` carries a drafter's tap hooks, and a shared round may use them
+    /// only when every sequence in the pass has its own destination (`hk.tap_lanes`, one entry a lane):
+    /// with a single `tap_ring` the pass would write every lane's rows into one stream's ring, which
+    /// `Pass.tapRingWrite` refuses (`error.TapRingSharedRound`).
     pub fn round(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out: u64, hk: batch.Hooks) !void {
-        const tap = if (seqs.len == 1) hk else batch.Hooks{};
+        const tap = if (seqs.len == 1 or hk.n_tap_lanes == seqs.len) hk else batch.Hooks{};
         if (seqs.len == 0 or seqs.len != ids.len) return error.UnexpectedTensor;
         var cap: usize = 0;
         for (seqs) |q| {
@@ -531,6 +533,8 @@ pub const Engine = struct {
                 .tap_ring = tap.tap_ring,
                 .tap_rows = tap.tap_rows,
                 .tap_source = tap.tap_source,
+                .tap_lanes = tap.tap_lanes,
+                .n_tap_lanes = tap.n_tap_lanes,
             },
             .clock = if (e.layer_clock) |*c| c else null,
             .probe = if (e.probe) |*p| p else null,
@@ -543,7 +547,9 @@ pub const Engine = struct {
             std.debug.print("layer_time: a ranked (TP) round runs the collective's own verify; this profiler is single-rank\n", .{});
             return error.LayerTimeRanked;
         }
-        if (e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
+        // a recorded round bakes the ring into the graph and its key names none of the tap hook, so a
+        // tapped round runs unrecorded — the same rule `window_graph.captures()` applies to a window
+        if (e.collective != null and round_graph.enabled() and tap.n_taps == 0 and !has_media and e.layers[0].dense_cut == null) {
             const key = try round_graph.Key.init(seqs, s.ids, scores, out);
             try e.round_graph.run(key, &p, ids);
         } else try p.chunk(ids, 0, null);

@@ -36,7 +36,10 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
 pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0 };
 
 /// Several streams' windows in one batched pass, each row's bits its lone pass's; `out` holds every row's scores.
-pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64) !void {
+/// `tap` is the pass's tap hook: the taps, the ring rows, and — when the pass can write a ring a lane — one
+/// destination per window, in the order the pass runs them. An empty hook taps nothing; without a table a
+/// shared pass writes no ring.
+pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, tap: batch.Hooks) !void {
     if (wins.len == 0) return error.UnexpectedTensor;
     var total: usize = 0;
     var cap: usize = 0;
@@ -77,12 +80,28 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
         .m = if (reads == .none) e.shipped() else e.model(),
         .seq = lanes[0].seq,
         .lanes = lanes,
-        .hooks = .{ .logits = .all, .logits_out = out },
+        .hooks = .{
+            .logits = .all,
+            .logits_out = out,
+            .taps = tap.taps,
+            .n_taps = tap.n_taps,
+            .tap_ring = tap.tap_ring,
+            .tap_rows = tap.tap_rows,
+            .tap_source = tap.tap_source,
+            // the destination table is in `wins` order, which is the order the lanes above are laid out,
+            // so a lane's block in the pass's rows is its own entry's `rows`
+            .tap_lanes = tap.tap_lanes,
+            .n_tap_lanes = tap.n_tap_lanes,
+        },
     };
     const media = for (wins) |w| {
         if (w.seq.media != null) break true;
     } else false;
-    if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media) {
+    // A tapped pass is recorded with the ring baked into the graph, and the key below names the scores,
+    // the kept rows and the lanes' buffers — not the rings — so a replay would write every lane's rows
+    // into the first lane's ring. A drafting pass runs unrecorded instead, as `captures()` refuses for a
+    // single window.
+    if (window_graph.enabled() and tap.n_taps == 0 and reads == .none and p.m.pocket == null and e.collective == null and !media) {
         // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
         const key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn);

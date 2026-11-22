@@ -94,6 +94,7 @@ pub const SeqState = parts.SeqState;
 pub const scoreStride = parts.scoreStride;
 pub const scoreBytes = parts.scoreBytes;
 pub const Lane = parts.Lane;
+pub const TapDest = parts.TapDest;
 pub const Model = parts.Model;
 const Gather = parts.Gather;
 
@@ -235,15 +236,11 @@ pub fn Pass(comptime Tri: type) type {
         pub fn tapRingWrite(self: *Self, n: usize) !void {
             const slot = self.tap_slot orelse return;
             self.tap_slot = null;
-            const ring = self.hooks.tap_ring;
             const rows = self.hooks.tap_rows;
-            if (ring == 0 or rows == 0) return error.TapRingMissing;
-            // A shared round writes one row a lane at that lane's own position, so its taps cannot go
-            // through this path (the ring is per stream and the rows are not one lane's). One lane is
-            // fine: its rows are its own, at its own position.
-            if (self.lanes.len > 1) return error.TapRingSharedRound;
+            const dests = self.hooks.tap_lanes[0 .. self.hooks.n_tap_lanes];
+            if (rows == 0) return error.TapRingMissing;
+            if (self.hooks.tap_ring == 0 and dests.len == 0) return error.TapRingMissing;
             if (n == 0) return;
-            const base = if (self.lanes.len == 1) self.lanes[0].pos else self.pos0;
             const src = switch (self.hooks.tap_source) {
                 .readout => self.s.mixed,
                 .normed => self.s.norm,
@@ -266,17 +263,43 @@ pub fn Pass(comptime Tri: type) type {
             if (std.c.getenv("TF_FLASHNEXT_TAP_DEBUG") != null) {
                 std.debug.print("tap: layer slot {d} rows {d} pos0 {d} ring_rows {d} mixed {x} norm {x}\n", .{ slot, n, self.pos0, rows, self.s.mixed, self.s.norm });
             }
+            if (dests.len > 0) {
+                // A shared pass with one destination a lane: the collapse above already covers all its
+                // rows, so this is the same wrap-run once a lane, with that lane's ring, that lane's
+                // base position, and that lane's offset into the collapsed buffer. A shared pass lays its
+                // rows lane-major in `dests` order, so the offset is the sum of the rows before it.
+                if (dests.len != self.lanes.len) return error.TapLaneCountMismatch;
+                var row0: usize = 0;
+                for (dests, self.lanes) |d, l| {
+                    if (d.ring == 0) return error.TapRingMissing;
+                    // The table must name the rows this pass wrote. A destination built for another lane
+                    // order writes one lane's taps into another lane's ring: the output stays plausible,
+                    // only the drafter reads the wrong rows, so the mismatch is refused here.
+                    if (d.rows != l.rows or d.pos != l.pos) return error.TapDestinationMismatch;
+                    try self.tapRun(d.ring, src, row0, d.pos, rows, slot, d.rows);
+                    row0 += d.rows;
+                }
+                return;
+            }
+            // Without destinations the pass writes one ring, so a shared round cannot: one lane is fine,
+            // its rows are its own, at its own position.
+            if (self.lanes.len > 1) return error.TapRingSharedRound;
+            const base = if (self.lanes.len == 1) self.lanes[0].pos else self.pos0;
+            try self.tapRun(self.hooks.tap_ring, src, 0, base, rows, slot, n);
+        }
+
+        /// Rows [r0, r0 + n) of `src`, the pass's collapsed rows in lane order, into `ring`: each lands at
+        /// the slot the position `base + i` names, and the run stops where the ring wraps, so a span
+        /// crossing the wrap is two copies. `slotOffset` is that arithmetic in 16-bit values; `copyCols`
+        /// takes byte addresses but its pitches and width in values, so each address is doubled here and
+        /// nowhere else, and the pitch is `n_taps * dims` values — a tap's row sits `slot * hidden` into
+        /// its slot, so one contiguous copy would land `n_taps` taps' worth in the first slot and be wrong.
+        fn tapRun(self: *Self, ring: u64, src: u64, r0: usize, base: usize, rows: usize, slot: usize, n: usize) !void {
             var at: usize = 0;
             while (at < n) {
-                const pos = base + at;
-                const first = pos % rows;
+                const first = (base + at) % rows;
                 const run = @min(n - at, rows - first);
-                // A tap's row at tap index `slot` sits `slot * hidden` into its ring slot, so the run
-                // is strided: one contiguous copy lands 5 slots' worth in the first slot and is wrong.
-                // `slotOffset` is that arithmetic in 16-bit values; `copyCols` takes byte addresses
-                // but its pitches and width in values, so each address is doubled here and nowhere
-                // else.
-                try self.copyCols(src + at * dims * 2, dims, ring + tapring.slotOffset(first, self.hooks.n_taps, slot, dims) * 2, self.hooks.n_taps * dims, dims, run);
+                try self.copyCols(src + (r0 + at) * dims * 2, dims, ring + tapring.slotOffset(first, self.hooks.n_taps, slot, dims) * 2, self.hooks.n_taps * dims, dims, run);
                 at += run;
             }
         }
