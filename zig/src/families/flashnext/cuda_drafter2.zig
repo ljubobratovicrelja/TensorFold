@@ -204,6 +204,10 @@ pub fn roundRefusal(sp: Span, low: u64, written: u64, covered: u64, anchor: u64,
 /// Why a round's lanes cannot share one `hold`: their prefixes must be the same span. A lane at
 /// another position read another stream's rows out of a pass that tapped one ring, and drafting from
 /// those would be wrong in a way no acceptance rate would name.
+///
+/// This is the unbatched contract. `holdBatch` does not use it: each lane's rows are its own ring's
+/// (`TapRingNotPerLane`), so a batched round addresses `S` states, not one shared span — the spans may
+/// differ, and the check that matters per lane is `roundRefusal`.
 pub fn sharedRefusal(spans: []const Span) ?anyerror {
     if (spans.len == 0) return error.DraftNoLanes;
     for (spans[1..]) |sp| if (sp.lo != spans[0].lo or sp.len != spans[0].len) return error.DraftSharedSpanMismatch;
@@ -412,12 +416,17 @@ pub const Draft2 = struct {
         // batched is false on purpose: a round's lanes each draft on their own state, one round at a
         // time, because a round rewrites its stream's whole prefix — batching them would be a second
         // frame, not a wider one.
+        //
+        // `TF_FLASHNEXT_DRAFT_BATCH=1` is the exception, read per call so one binary serves both arms:
+        // the round then takes `items.len` blocks in one call, each block still on its own state, so the
+        // call really is a wider frame and the depth planner prices it as one. Without the flag this is
+        // the shipped shape, `hold` one lane at a time.
         return .{
             .depth = @intCast(depth),
             .step_ms = self.step_ms,
             .draft_ms = self.draft_ms,
             .plain_guard = true,
-            .batched = false,
+            .batched = fwd.batchFromEnv(),
             // saturating rather than erroring: a facts() has no error to give, and an overflow here is
             // a dimension no GPU could hold (the four buffers are each a window's rows)
             .stream_bytes = self.ringBytes() +| self.ctxBytes() +| (fwd.Draft.stateBytes(self.fwd.c) catch 0),
@@ -531,8 +540,47 @@ pub const Draft2 = struct {
             if (it.lanes != null) return error.DraftTreesUnsupported;
             spans[i] = span(it.position - 1, self.fwd.c.window);
         }
+        // `TF_FLASHNEXT_DRAFT_BATCH=1`: one call drafts its lanes as one batch of blocks. Read per call
+        // so one binary serves both arms of the A/B — without it this is the shipped serial path.
+        if (fwd.batchFromEnv() and items.len > 1) return self.holdBatch(items, spans[0..items.len]);
         if (sharedRefusal(spans[0..items.len])) |e| return e;
         for (items, spans[0..items.len]) |it, sp| try self.round(it, sp);
+    }
+
+    /// One call, `items.len` blocks: the per-lane checks and the prefix gather are `round`'s exactly,
+    /// then one batched forward addresses `items.len` states instead of running `round` that many times.
+    /// Groups of `fwd.max_batch` keep a wider round inside the batch's row cap.
+    fn holdBatch(self: *Self, items: []const dr.Hold, spans: []const Span) anyerror!void {
+        const rows = self.ringRows();
+        var group: [fwd.max_batch]*fwd.State = undefined;
+        var lane: [fwd.max_batch]*State = undefined;
+        var rounds: [fwd.max_batch]fwd.Round = undefined;
+        var outs: [fwd.max_batch][]u32 = undefined;
+        var start: usize = 0;
+        while (start < items.len) {
+            const n = @min(fwd.max_batch, items.len - start);
+            for (0..n) |j| {
+                const i = start + j;
+                const st = self.states.get(items[i].stream) orelse return error.UnknownStream;
+                const anchor = items[i].position - 1;
+                const sp = spans[i];
+                if (roundRefusal(sp, st.low(rows), st.written, st.covered, anchor, rows)) |e| {
+                    std.log.err("draft2 round refused ({s}): span [{d},{d}) low {d} written {d} covered {d} anchor {d} rows {d}", .{
+                        @errorName(e), sp.lo, sp.lo + sp.len, st.low(rows), st.written, st.covered, anchor, rows,
+                    });
+                    return e;
+                }
+                if (skipped(st.st.end, anchor)) self.fwd.invalidate(&st.st);
+                const ctx = try self.gather(st, sp);
+                rounds[j] = .{ .ctx = ctx, .ctx_len = sp.len, .anchor = items[i].pending, .position = anchor };
+                outs[j] = st.held[0..depth];
+                group[j] = &st.st;
+                lane[j] = st;
+            }
+            try self.fwd.draftBatch(group[0..n], rounds[0..n], outs[0..n]);
+            for (0..n) |j| lane[j].held_n = depth;
+            start += n;
+        }
     }
 
     /// One stream's block: the prefix from its ring, then the drafter's round.

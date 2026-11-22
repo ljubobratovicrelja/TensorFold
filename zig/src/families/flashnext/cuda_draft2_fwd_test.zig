@@ -227,3 +227,81 @@ test "the walk's candidate table is one [rows, topk], addressed by step and lane
     try std.testing.expectEqual(@as(usize, 207), blocked);
     try std.testing.expectEqual(@as(usize, 2 * rows - 2), blocked / topk);
 }
+
+// -----------------------------------------------------------------------------------------------
+// The batch layout (`TF_FLASHNEXT_DRAFT_BATCH`): the round's buffers S blocks deep.
+//
+// The batch's whole contract on the host is addressing: a row-wise kernel writes `S * block` rows in
+// one launch, and a block-scoped kernel gets block `b`'s slice through `BatchBufs.view`. What these
+// tests pin is that the two agree about where a block's rows are, and that every slice a view hands
+// out is inside the booking — the class of fault the 511 GB read was.
+// -----------------------------------------------------------------------------------------------
+
+/// The served checkpoint's geometry, spelled for the host: enough to pin addressing, no weights.
+const layout = fwd.Config{
+    .hidden = 2560,
+    .intermediate = 7680,
+    .layers = 5,
+    .vocab = 248_320,
+    .heads = 32,
+    .kv_heads = 8,
+    .head_dim = 128,
+    .block = 8,
+    .mask = 248_077,
+    .window = 2048,
+    .group = 16,
+    .conv_kernel = 2,
+    .rank = 256,
+    .topk = 16,
+    .eps = 1e-6,
+    .theta = 10_000.0,
+    .n_taps = 5,
+};
+
+test "eight blocks is the ceiling because a batch's rows must fit one fuse chunk" {
+    try std.testing.expectEqual(fwd.ctx_chunk, fwd.max_batch * layout.block);
+}
+
+test "a batch books each buffer S blocks deep, block-major" {
+    const c = layout;
+    const B = c.block;
+    const R = B - 1;
+    var bb: fwd.BatchBufs = undefined;
+    const total = try fwd.placeBatch(c, 0x1_000, 4, &bb);
+
+    // block 1 begins where block 0's rows end, for every block-scoped buffer
+    try std.testing.expectEqual(bb.h + B * c.hidden * 2, bb.view(c, 1).h);
+    try std.testing.expectEqual(bb.cand + R * c.topk * 4, bb.view(c, 1).cand);
+    try std.testing.expectEqual(bb.ctx + fwd.ctx_chunk * c.hidden * 2, bb.view(c, 1).ctx);
+    try std.testing.expectEqual(bb.ids + B * 4, bb.view(c, 1).ids);
+    try std.testing.expectEqual(bb.err + 16, bb.view(c, 1).err);
+    // the group sums are shared: one projection's sums are consumed by the decode queued after it on
+    // the same stream, so a view cannot hand out its own copy without growing the booking
+    try std.testing.expectEqual(bb.sums, bb.view(c, 3).sums);
+
+    // every slice a view hands out is inside the booking
+    for (0..4) |b| {
+        const v = bb.view(c, b);
+        try std.testing.expect(v.h + B * c.hidden * 2 <= 0x1_000 + total);
+        try std.testing.expect(v.cand + R * c.topk * 4 <= 0x1_000 + total);
+        try std.testing.expect(v.lg + R * c.vocab * 4 <= 0x1_000 + total);
+        try std.testing.expect(v.ctx + fwd.ctx_chunk * c.kvWidth() * 2 <= 0x1_000 + total);
+    }
+}
+
+test "the head's tables are the batch's rows, not one block's" {
+    const c = layout;
+    const R = c.block - 1;
+    var bb: fwd.BatchBufs = undefined;
+    const total = try fwd.placeBatch(c, 0x1_000, fwd.max_batch, &bb);
+    // `tf_fxd2_topf32` addresses `(blockIdx.x * rows + r) * topk` and `tf_fxd2_rescore_top` writes
+    // `IDS[r * topk + i]` for `r < rows`: with rows = S * (block - 1) the last block's last row must
+    // still be inside the booking, which is the address the single-block guard protected.
+    const rows = fwd.max_batch * R;
+    try std.testing.expectEqual(@as(usize, 56), rows);
+    try std.testing.expect(bb.part + rows * c.topk * 8 <= 0x1_000 + total);
+    try std.testing.expect(bb.lg + rows * c.vocab * 4 <= 0x1_000 + total);
+    try std.testing.expect(bb.hids + rows * fwd.head_kcov * 4 <= 0x1_000 + total);
+    // and the last block's view is the last slice, not the first
+    try std.testing.expectEqual(bb.lg + (fwd.max_batch - 1) * R * c.vocab * 4, bb.view(c, fwd.max_batch - 1).lg);
+}
