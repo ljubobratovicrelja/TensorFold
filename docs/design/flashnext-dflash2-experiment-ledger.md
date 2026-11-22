@@ -588,3 +588,19 @@ round. `useAttn` now returns false when the glue is `kv8`; verified serving four
 set under fp8 (`failed=0`, 106.6 aggregate at 128 tokens). Verdict: **FIXED (safety)**.
 
 Not measured: vision, the disk imprint tier, and real-traffic thinking prompts at this width.
+
+**The same ladder at the tuned sampling** (temp 1.0 / top-p .95 / top-k 20, same shape, same session,
+three arms, `--temperature 1.0 --seed 1234`), because greedy is not the setting this model is
+benchmarked at:
+
+| arm | 1 lane | 2 lanes | 4 lanes | 4/1 aggregate |
+| --- | ---: | ---: | ---: | ---: |
+| MTP | 55.4 | 87.5 | 128.0 | 2.31x |
+| DFlash2 affine4, batched verify | 49.0 | 77.1 | 103.0 | 2.10x |
+| same, `WINDOW_ROWS=1` (pre-ML3) | 49.5 | 56.0 | 58.5 | 1.18x |
+
+Rounds at 4 lanes: MTP 91.9 ms, batched 124.1 ms, control 240.6 ms. Sampling costs the drafter arm
+about 25% of its aggregate against greedy (136.9 -> 103.0 at four lanes) because the drafts are drawn
+from a distribution rather than an argmax, and it costs the control almost nothing (63.1 -> 58.5) —
+the gap between the two arms is *wider* under sampling, not narrower. The conclusion does not depend
+on the sampling setting.
