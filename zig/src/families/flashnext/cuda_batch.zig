@@ -237,7 +237,7 @@ pub fn Pass(comptime Tri: type) type {
             const slot = self.tap_slot orelse return;
             self.tap_slot = null;
             const rows = self.hooks.tap_rows;
-            const dests = self.hooks.tap_lanes[0 .. self.hooks.n_tap_lanes];
+            const dests = self.hooks.tap_lanes[0..self.hooks.n_tap_lanes];
             if (rows == 0) return error.TapRingMissing;
             if (self.hooks.tap_ring == 0 and dests.len == 0) return error.TapRingMissing;
             if (n == 0) return;
