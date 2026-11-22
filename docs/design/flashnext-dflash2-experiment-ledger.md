@@ -604,3 +604,11 @@ about 25% of its aggregate against greedy (136.9 -> 103.0 at four lanes) because
 from a distribution rather than an argmax, and it costs the control almost nothing (63.1 -> 58.5) —
 the gap between the two arms is *wider* under sampling, not narrower. The conclusion does not depend
 on the sampling setting.
+
+**Deployed 2026-11-22.** `ml-batch` merged into `running` (`b7c46632e`) and rebuilt; the unit now
+serves the DFlash2 affine4 arm on `:8005` — `--drafter ~/.cache/tensorfold/dflash2-affine4` plus
+`TF_FLASHNEXT_ATTN_SPLIT=1`, `TF_FLASHNEXT_HEAD_FP8=1`, `TF_FLASHNEXT_HEAD_FP8_DIR=.../head-fp8-rtn`,
+`TF_FLASHNEXT_ATTN_LANES` left unset (unusable under fp8). Boot line: `model 77.72 GiB; 4 streams at
+once, 4.95 GiB each ... of 32.9 GiB left after a 9.0 GiB reserve; a 12.0 GiB prompt cache`; serving in
+82.1 s; first measured rounds `accepted=8/9` over 16 rounds. Pre-drafter unit kept as
+`dgx-flashnext.service.bak-2026-11-22-dflash2`. Ladder figure: `docs/design/research/ml7-lane-ladder.png`.
