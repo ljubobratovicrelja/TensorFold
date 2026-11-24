@@ -228,7 +228,7 @@ fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !
 pub fn attach(a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, root: []const u8, kernels: ?[]const u8, loaded: anytype, store: *api.prompt_cache.Store) !void {
     loaded.target.ctx = ctx;
     const id = try identity(a, io, ctx, o.dir, kernels, loaded.backend, loaded.target, o.model_type);
-    try open(o, root, id.id, id.rate, store, "nemotron", null);
+    try open(o, root, id.id, id.rate, store, "nemotron", null, 0);
 }
 
 /// The disk module of a family's kept states (image, probe, facts), or null: Nemotron's is this file's own.
@@ -243,7 +243,8 @@ pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, 
         if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
         const p = try K.probe(a, io, loaded.backend, loaded.target);
         const staging = stagingOf(K, loaded.target);
-        try open(o, root, try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" }), p.rate, store, name, staging);
+        const longest: u32 = if (@hasDecl(K, "longest")) K.longest(loaded.target) else 0;
+        try open(o, root, try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" }), p.rate, store, name, staging, longest);
     }
 }
 
@@ -252,17 +253,18 @@ fn stagingOf(comptime K: type, t: anytype) ?u64 {
     return if (@hasDecl(K, "staging")) K.staging(t) else null;
 }
 
-fn open(o: api.Open, root: []const u8, id: u64, rate: f64, store: *api.prompt_cache.Store, name: []const u8, staging: ?u64) !void {
+fn open(o: api.Open, root: []const u8, id: u64, rate: f64, store: *api.prompt_cache.Store, name: []const u8, staging: ?u64, longest: u32) !void {
     const gibs = struct {
         fn bytes(g: f64) u64 {
             return @intFromFloat(g * (1 << 30));
         }
     }.bytes;
     // --spill-gib: evicted states only (or with --learn-conversations, both); --checkpoint-slots bounds RAM beside it
-    var opts: rows.Options = .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .spill = o.spill, .slots = @import("disk_spill.zig").slots(o) };
+    var opts: rows.Options = .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .spill = o.spill, .slots = @import("disk_spill.zig").slots(o), .longest = longest };
     if (staging) |bytes| opts.staging_bytes = bytes; // else the store's own default
     const r = try rows.attach(store.gpa, store, opts);
     r.prefill_rate = rate;
+    if (longest != 0) std.log.info("{s}: disk staging permit {d} MiB, one whole state at {d} tokens", .{ name, r.staging_bytes >> 20, longest });
     std.log.info("{s}: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB)", .{ name, r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20 });
 }
 
@@ -289,7 +291,7 @@ test "CUDA disk open: --spill-gib's mode and --checkpoint-slots reach the store"
     // a disk module that opens the store itself, through this file's open, under a fixed identity and no device
     const K = struct {
         pub fn attach(_: Allocator, _: std.Io, _: *const cuda.Context, o: api.Open, root: []const u8, _: ?[]const u8, _: anytype, store: *api.prompt_cache.Store) !void {
-            try open(o, root, 7, 1.0, store, "fake", 3 << 30);
+            try open(o, root, 7, 1.0, store, "fake", 3 << 30, 0);
         }
         fn bytes(_: *anyopaque, _: u32) u64 {
             return 0;
@@ -393,4 +395,54 @@ test "CUDA disk open: attachKept passes a disk module's staging permit, else the
     const default = (rows.Options{ .root = "", .identity = 0, .cap = 0, .floor = 0, .daily = 0 }).staging_bytes;
     try std.testing.expectEqual(default, try keptStaging(Plain));
     try std.testing.expectEqual(@as(u64, 3 << 30), try keptStaging(Declared));
+}
+
+test "CUDA disk open: one whole state at --context widens the permit past the 1 GiB floor" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const row: u64 = 4096; // 4 KiB a token: a 1 GiB state at 262,144 tokens
+    const Img = struct {
+        fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+            try out.append(a, .{ .bytes = @as(u64, at) * row, .row = row });
+        }
+        fn gather(_: *anyopaque, _: api.prompt_cache.Saved, _: []const rows.image.Range, _: []u8) anyerror!void {}
+        fn scatter(_: *anyopaque, _: api.prompt_cache.Saved, _: []const rows.image.Range, _: []const u8) anyerror!void {}
+    };
+    const img: rows.Image = .{ .parts = Img.parts, .gather = Img.gather, .scatter = Img.scatter, .blank = struct {
+        fn blank(_: *anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
+            return error.Unused;
+        }
+    }.blank };
+    const K = struct {
+        pub fn attach(_: Allocator, _: std.Io, _: *const cuda.Context, o: api.Open, root: []const u8, _: ?[]const u8, _: anytype, store: *api.prompt_cache.Store) !void {
+            try open(o, root, 7, 1.0, store, "fake", null, 262_144);
+        }
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 0;
+        }
+        fn save(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
+            return error.Unused;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: api.prompt_cache.Saved) anyerror!void {}
+        fn drop(_: *anyopaque, _: api.prompt_cache.Saved) void {}
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var family: u8 = 0;
+    const o: api.Open = .{ .dir = "d", .model_type = "qwen4_exp", .learn = root, .learn_conversations = true, .spill = .evicted, .learn_gib = 20 };
+    const vt: api.prompt_cache.Snapshots.VTable = .{ .bytes = K.bytes, .save = K.save, .restore = K.restore, .drop = K.drop, .rows = &img };
+    var store = api.prompt_cache.Store.init(gpa, .{ .ptr = &family, .vtable = &vt }, .{ .lookahead = 1 }, 8 << 30);
+    attachKept(K, "fake", gpa, io, undefined, o, root, null, @as(u8, 0), &store) catch |e| {
+        store.deinit();
+        return e;
+    };
+    const r = store.disk.?;
+    defer r.deinit();
+    defer store.deinit();
+    // the state is one 1 GiB image plus its metadata: the permit takes it whole instead of stopping at the 1 GiB floor
+    const priced = try rows.write.coldCharge(r, 262_144);
+    try std.testing.expect(priced > 1 << 30);
+    try std.testing.expectEqual(priced, r.staging_bytes);
 }
