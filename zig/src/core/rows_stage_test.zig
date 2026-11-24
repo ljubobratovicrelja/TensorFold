@@ -193,6 +193,26 @@ test "rows stage: an eviction cannot wait, so a full permit skips the copy" {
     try t.expectEqual(@as(usize, 1), x.r.states.items.len);
 }
 
+test "rows stage: a permit that takes one whole state writes it; the old floor refuses it cleanly" {
+    // A Flash Next state past the 1 GiB floor: with the permit widened to the state's whole disk charge it is written;
+    // under the old floor it is skipped with nothing left on disk (no state file, no partial file, no published state).
+    for ([_]bool{ true, false }) |wide| {
+        const x = try Fixture.open("stage-room", .finish, false, 1 << 10);
+        defer x.close();
+        const whole = try rows.write.coldCharge(x.r, 1100);
+        try t.expect(whole > 1 << 10);
+        if (wide) x.r.staging_bytes = rows.permit(1 << 10, whole, x.s.budget);
+        try t.expectEqual(if (wide) whole else @as(u64, 1 << 10), x.r.staging_bytes);
+        try x.keep(&fixture.prompt(17), 1000);
+        try x.settle();
+        try t.expectEqual(@as(usize, if (wide) 1 else 0), x.r.states.items.len);
+        try t.expectEqual(@as(u64, if (wide) 0 else 1), x.r.counts.skipped);
+        if (!wide) try t.expectEqual(error.StagingFull, x.r.failures.records[0].?.err);
+        try t.expectEqual(@as(usize, if (wide) 1 else 0), fixture.files(x.r.dir, ".st"));
+        try t.expectEqual(@as(usize, 0), fixture.files(x.r.dir, ".part"));
+    }
+}
+
 test "rows stage: a newer save that fits beside the jobs in flight is staged ahead of one that waits" {
     const x = try Fixture.open("stage-ahead", .finish, false, 1 << 20);
     defer x.close();

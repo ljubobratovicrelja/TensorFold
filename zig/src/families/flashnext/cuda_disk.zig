@@ -206,6 +206,12 @@ pub fn Kept(comptime F: type) type {
             return .{ @intFromBool(c.head != null), @intFromBool(c.engine.kv8), @intFromBool(ringOf(c) != null) };
         }
 
+        /// The longest state this server keeps (--context): its disk staging permit widens to one whole state at it,
+        /// as Qwen3.8-27B's does, so a conversation past 1 GiB of KV is written instead of skipped with StagingFull.
+        pub fn longest(target: *anyopaque) u32 {
+            return @intCast(@min(of(target).context, std.math.maxInt(u32)));
+        }
+
         /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).
         /// v2: the image's words carry the drafter's ring marks and its parts a ring, so no v1 state is read as one.
         pub const policy_domain = "flash-cuda-policy-v2";
