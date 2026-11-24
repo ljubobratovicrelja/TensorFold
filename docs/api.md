@@ -1147,7 +1147,10 @@ one Mac, and Nemotron, the Qwen3.5 hybrids and Flash Next on CUDA, keep them; ot
 The engine stages an owned copy between rounds, and an I/O thread writes and fsyncs it. Staging has a 1 GiB byte permit
 and at most eight jobs. Qwen3.8-27B widens the permit to one whole state at its `--context`, with none of its rows on
 disk yet, but never past `--prompt-cache-gib`: a conversation whose first save or post-compaction prompt holds more
-than about 13K new tokens is still written. A save is charged only its new bytes, the rows not already on disk.
+than about 13K new tokens is still written. Flash Next on CUDA widens it the same way, to one whole state at its
+`--context`, but never past `--prompt-cache-gib`: a cold 100k+ token state (a first save, or the first save after a
+compaction) is staged whole instead of skipped with `StagingFull`, and a state larger than the RAM cache is not priced
+past it, since the cache could never hold it whole. A save is charged only its new bytes, the rows not already on disk.
 A save that finds either full but would fit alone waits in the queue until a write finishes; one
 that cannot fit even then is skipped. So is a waiting save whose state leaves RAM, unless `--spill-gib` copies it then
 (below); that copy, like any made at an eviction, is skipped when the permit is full. A block still being written is
