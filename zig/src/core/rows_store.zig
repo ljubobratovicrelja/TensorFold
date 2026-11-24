@@ -70,10 +70,24 @@ pub const Options = struct {
     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
 };
 
+/// The staging permit: one whole state at `longest` tokens (`whole`, 0 when the host prices none) or the floor at
+/// least, never past the RAM cache's `cache` budget.
+///
+/// Without `longest` a family keeps the 1 GiB floor, and a state whose first save or post-compaction prompt needs
+/// more new bytes than that is skipped with `StagingFull` however much room the tier holds: incremental saves of a
+/// growing conversation stay under the floor, a cold 100k+ token state does not. A family that names its context
+/// lets the permit take that state whole, as Qwen3.8-27B already does. A state larger than the RAM cache can never
+/// be resident whole, so it is not priced beyond the cache either: a save the cache could not keep has no copy to
+/// stage.
+pub fn permit(floor: u64, whole: u64, cache: u64) u64 {
+    return @max(floor, @min(whole, cache));
+}
+
 /// The store under `o`, the RAM store's disk: `o.slots` bounds what it keeps in RAM.
 pub fn attach(gpa: Allocator, store: *pc.Store, o: Options) !*Rows {
     const r = try Rows.open(gpa, store.family, o);
-    r.staging_bytes = @max(o.staging_bytes, @min(write.coldCharge(r, o.longest) catch 0, store.budget)); // unpriced: the floor
+    const whole = write.coldCharge(r, o.longest) catch 0; // unpriced: the floor
+    r.staging_bytes = permit(o.staging_bytes, whole, store.budget);
     store.disk = r;
     if (o.slots) |n| store.most = n;
     return r;
@@ -597,4 +611,21 @@ fn makePath(gpa: Allocator, dir: [:0]const u8) !void {
 
 test {
     _ = @import("rows_all_test.zig");
+}
+
+const GiB = 1 << 30;
+
+test "staging permit: a family that prices no state keeps the 1 GiB floor" {
+    // whole == 0 (no Options.longest): the permit is the floor, whatever the cache budget leaves.
+    try std.testing.expectEqual(GiB, permit(GiB, 0, 8 * GiB));
+    try std.testing.expectEqual(4 * GiB, permit(4 * GiB, 0, 8 * GiB));
+}
+
+test "staging permit: a state past the floor is staged whole, within the RAM cache's budget" {
+    const whole: u64 = 3778 << 20; // a 199,855-token Flash Next state, measured: 3.69 GiB on disk at ~19.3 KiB/token
+    try std.testing.expectEqual(whole, permit(GiB, whole, 12 * GiB)); // the served configuration: 12 GiB of cache
+    try std.testing.expectEqual(GiB, permit(GiB, GiB / 2, 12 * GiB)); // short of the floor: the floor still holds
+    try std.testing.expectEqual(8 * GiB, permit(GiB, 8 * GiB, 8 * GiB)); // exactly the cache is one whole state
+    // a state larger than the RAM cache can never be resident whole, so it is not priced past it
+    try std.testing.expectEqual(8 * GiB, permit(GiB, 40 * GiB, 8 * GiB));
 }
