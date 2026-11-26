@@ -213,8 +213,22 @@ pub const Rule = struct {
         return @min(most, @as(i64, granted) + r.slack(who));
     }
 
+    /// A diagnostic override: `TF_FLASHNEXT_FORCE_DEPTH` asks for that many drafts every round,
+    /// bypassing the allocation rule. The reference implementations have no depth policy at all — their
+    /// round is a fixed block — so this is how a served round is compared against the vendor's
+    /// constant-width one. Unset, nothing here runs.
+    fn forcedDepth() ?i64 {
+        const v = std.c.getenv("TF_FLASHNEXT_FORCE_DEPTH") orelse return null;
+        const d = std.fmt.parseInt(i64, std.mem.span(v), 10) catch return null;
+        return @max(0, d);
+    }
+
     /// Python `_head_depth`: the next round's head drafts for a stream (0 when forced, 1 or none with a copy ahead).
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
+        if (forcedDepth()) |f| {
+            if (who.finished or who.forced) return 0;
+            return @min(f, @max(1, who.draft_room - 1));
+        }
         const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.granted_depth)
             try r.grantDepth(who.*)
         else if (r.node_probabilities and !((who.sampled or r.k.floor_rates) and r.confidence_floor != null))
