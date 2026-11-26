@@ -30,9 +30,10 @@ pub const kcov: usize = 64;
 /// The entries one rank CTA sorts: a `tile`-wide slice of a row's vocabulary, 64 KiB of shared.
 pub const tile: usize = 8192;
 
-/// The rows one call may take, matching the pass scratch's `head_rows_one` (`cuda_scratch_sizes.zig`):
-/// the staging below is sized once at load for this many. A call with more rows is refused by name
-/// rather than silently ranked without its rescore.
+/// The rows one staged sub-call takes, matching the pass scratch's `head_rows_one`
+/// (`cuda_scratch_sizes.zig`): the staging below is sized once at load for this many. `project`
+/// chunks a wider call into sub-calls of at most this many, so a shared verify handing the head
+/// several lanes' windows still takes the fp8 path rather than aborting the round.
 pub const rows_max: usize = 32;
 
 /// The first pass's CTAs a row: the tiles that cover the vocabulary, the last one fewer entries.
@@ -254,17 +255,35 @@ pub const Head = struct {
         h.gpa.destroy(h);
     }
 
-    /// One head over `n` rows into `out` (bf16 logits, `vocab * 2` bytes a row), in six launches:
-    /// the FP8G GEMM, the two rank selects, the gather, the exact dot, the patch and the cast.
+    /// One head over `n` rows into `out` (bf16 logits, `vocab * 2` bytes a row), in six launches
+    /// per chunk: the FP8G GEMM, the two rank selects, the gather, the exact dot, the patch and
+    /// the cast.
+    ///
+    /// The staging holds `rows_max` rows at most, so a wider call runs as that many sub-calls
+    /// over the contiguous `s.mixed` input and `out` output blocks, each reusing the staging from
+    /// its base. The shared MTP verify hands the head every lane's window rows in one pass — at
+    /// four lanes and the drafted depth that is past `rows_max` most rounds — and those rounds
+    /// take the fp8 head too, not an abort.
     ///
     /// `pass` is the batched pass (its `s.mixed` is the head's input rows, `m.head` the engine's
     /// tiled bf16 table the rescore gathers from, and `k.native_lane` the packed-weight lane).
     pub fn project(h: *Head, pass: anytype, out: u64, n: usize) !void {
-        if (n == 0 or n > rows_max) return error.HeadFp8RowsUnsupported;
+        if (n == 0) return error.HeadFp8RowsUnsupported;
+        var row0: usize = 0;
+        while (row0 < n) {
+            const rows = @min(rows_max, n - row0);
+            try h.projectChunk(pass, pass.s.mixed + row0 * h.k, out + row0 * h.vocab * 2, rows);
+            row0 += rows;
+        }
+    }
+
+    /// One staged sub-call: every launch of `project` over its `rows` rows, whose input starts at
+    /// `mixed` and whose logits land at `out`. The staging is read from zero each time.
+    fn projectChunk(h: *Head, pass: anytype, mixed: u64, out: u64, n: usize) !void {
         const stream = pass.stream;
         const tiles = tilesOf(h.vocab);
         // 1. the rank's GEMM, over the quantised table
-        try pass.k.native_lane.matmulF32(stream, pass.s.mixed, h.k, n, h.w, h.est.lg, 0);
+        try pass.k.native_lane.matmulF32(stream, mixed, h.k, n, h.w, h.est.lg, 0);
         // 2. one candidate list a tile, 3. the row's list of the tiles' lists
         try launch(stream, h.rank_tile, .{ tiles, n, 1 }, 256, tile * 8, .{
             h.est.lg, h.est.part, ci(h.vocab), ci(kcov), ci(n), ci(tile),
@@ -278,7 +297,7 @@ pub const Head = struct {
             pass.m.head.w.ptr, h.est.ids, h.est.gath, ci(n), ci(kcov), ci(h.k),
         });
         try launch(stream, h.rescore, .{ (cands + 127) / 128, 1, 1 }, 128, 0, .{
-            h.est.gath, pass.s.mixed, h.est.resc, ci(cands), ci(kcov), ci(h.k),
+            h.est.gath, mixed, h.est.resc, ci(cands), ci(kcov), ci(h.k),
         });
         // 6. the exact values over the FP8 ones, then the row as bf16 — the shape every arm writes
         try launch(stream, h.patch, .{ n, 1, 1 }, 128, 0, .{
@@ -413,4 +432,24 @@ test "Flash Next head fp8: the flag is off unless a path is named, and 0 is off"
     try std.testing.expect(choice("") == null);
     try std.testing.expect(choice("0") == null);
     try std.testing.expectEqualStrings("/tmp/head", choice("/tmp/head").?);
+}
+
+test "Flash Next head fp8: a wide call chunks inside the staged width, covering every row" {
+    // the shape the shared MTP verify hands the head: four lanes' windows in one call.
+    // `project` walks that as sub-calls of at most `rows_max` over the contiguous blocks.
+    for ([_]usize{ 1, 32, 33, 36, 64, 128 }) |n| {
+        var row0: usize = 0;
+        var chunks: usize = 0;
+        var covered: usize = 0;
+        while (row0 < n) {
+            const rows = @min(rows_max, n - row0);
+            try std.testing.expect(rows > 0 and rows <= rows_max);
+            try std.testing.expectEqual(covered, row0); // contiguous, no gap and no overlap
+            row0 += rows;
+            covered = row0;
+            chunks += 1;
+        }
+        try std.testing.expectEqual((n + rows_max - 1) / rows_max, chunks);
+        try std.testing.expectEqual(n, covered);
+    }
 }
