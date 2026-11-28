@@ -3,6 +3,7 @@ const std = @import("std");
 const lanes = @import("lanes");
 const mtp = @import("cuda_mtp.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
+const depth_rule = @import("drafts.zig");
 const be = lanes.backend;
 
 /// TF_FLASHNEXT_BATCH_HEADS=0 drafts a shared round's streams one at a time (the batched head gives the same drafts).
@@ -14,6 +15,11 @@ pub fn batchHeads() bool {
 /// TF_FLASHNEXT_SAMPLED_HEADS=0 keeps sampled streams (temperature above zero) out of a shared round's batched head.
 pub fn sampledHeads() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_SAMPLED_HEADS", true) catch true;
+}
+
+/// A lane's governed width, started at the configured depth (`--mtp-drafts`, `--mtp-drafts-greedy`) so its first round is unchanged.
+pub fn governed(self: anytype) depth_rule.DepthRule {
+    return depth_rule.DepthRule.governed(@max(self.depth, self.depth_greedy));
 }
 
 /// TF_FLASHNEXT_DEPTH_LOG=1: every 200 draft calls, the drafts a stream got by round width (streams drafting together).
@@ -77,6 +83,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
         if (r.lanes != null) continue;
         if (mtp.isSampled(r.stream.sampling) and !sampledHeads()) continue;
         const l = try self.lane(r.stream);
+        if (l.rule == null and self.adaptive) l.rule = governed(self);
         const d = if (l.draft) |*x| x else continue;
         if (d.media != null) continue;
         if (r.rows) |path| {
@@ -89,6 +96,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
         if (r.position != l.seq.fed + 1) return error.PositionMismatch;
         const room = l.seq.cap - l.seq.fed - 1;
         counts[n] = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rl.greedy)), room);
+        if (l.rule) |*g| counts[n] = @min(counts[n], g.pick());
         if (r.rows) |path| {
             nexts[n] = r.follow[0..path.len];
             rows[n] = d.streams.ptr;
