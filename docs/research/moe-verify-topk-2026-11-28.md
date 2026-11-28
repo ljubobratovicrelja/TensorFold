@@ -78,3 +78,24 @@ detail of the check.
 
 Verdict: keep top-5 on every row. The flag stays as an off-by-default instrument for future routing work.
 
+## With reasoning on, the cost disappears — and so does the gain
+
+Same 200-item subset (120 MMLU-Pro + 80 TriviaQA, seed 0), `--thinking --reasoning-effort medium
+--thinking-budget 2048`, 2,304 max tokens, one arm per server:
+
+| arm | MMLU-Pro | delta | TriviaQA | delta | median reasoning tok | median latency |
+|---|---:|---:|---:|---:|---:|---:|
+| top-5 | 0.758 | — | 0.725 | — | 327 | 32 s |
+| top-4 | 0.742 | −1.7 ±6.6 | 0.787 | +6.2 ±6.4 | 340 | 33 s |
+| top-3 | 0.717 | −4.2 ±7.5 | 0.713 | −1.3 ±5.5 | 346 | 36 s |
+
+Two conclusions. First, reasoning absorbs the perturbation: the −7 to −12 point loss measured with
+thinking off is gone (both deltas inside their CIs). Second, the speed gain is gone with it, and turns
+negative — thinking produces narrow passes (rows 1–2), where the expert saving is a few percent of an
+already-small stage, while the perturbed rows add reasoning tokens (346 vs 327).
+
+So the lever only moves in the regime we do not serve: narrowing verify rows helps speed only when
+reasoning is off, and costs accuracy only when reasoning is off. In the thinking-on regime it is a wash
+on both axes.
+
+
