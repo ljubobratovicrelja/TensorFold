@@ -42,6 +42,10 @@ pub const name_max = 24;
 const time_env: [:0]const u8 = "TF_FLASHNEXT_LAYER_TIME";
 const dump_env: [:0]const u8 = "TF_FLASHNEXT_LAYER_DUMP";
 
+/// `--profile-log FILE`: a JSON line a pass, appended, for plotting hot paths from the served engine.
+/// Set by the loader before the engine is built (cuda_lanes_load.zig), so `wanted` sees it at init.
+pub var log_file: ?[]const u8 = null;
+
 /// The stages of one layer, in the order it runs them; the name a record carries is this plus `_{d}`.
 const stage_names = [per_layer][]const u8{
     "conv_attn_in", // the input mix and read-out, the n-gram block, the tap ring's copy
@@ -82,7 +86,7 @@ pub fn dirFromEnv() ?[]const u8 {
 
 /// Either flag: the dump alone is a reason to record.
 pub fn wanted() bool {
-    return enabled() or dirFromEnv() != null;
+    return enabled() or dirFromEnv() != null or log_file != null;
 }
 
 /// One engine's event pool and the pass currently recording into it.
@@ -232,6 +236,28 @@ pub const Clock = struct {
         }
         std.debug.print("  embed {d:.3}  final_norm_block {d:.3}  head {d:.3}\n", .{ ms[0], ms[per_layer * n_l + 1], ms[per_layer * n_l + 2] });
         try c.dump(ms, total, mode);
+        c.writeLog(ms, total, mode) catch |err| std.debug.print("layer_time: the profile log failed ({s})\n", .{@errorName(err)});
+    }
+
+    /// One JSON line a pass in `--profile-log`'s file, appended: pass shape and every stage's ms.
+    fn writeLog(c: *Clock, ms: []const f32, total: f64, mode: []const u8) !void {
+        const path = log_file orelse return;
+        var text: std.Io.Writer.Allocating = .init(c.gpa);
+        defer text.deinit();
+        const w = &text.writer;
+        try w.print(
+            "{{\"pass\":{{\"mode\":\"{s}\",\"rows\":{d},\"position\":{d},\"layers\":{d},\"chunk\":{d},\"total_ms\":{d:.3}}},\"stages\":[",
+            .{ mode, c.rows, c.pos0, c.layers, c.chunk_rows, total },
+        );
+        var name_buf: [name_max]u8 = undefined;
+        for (ms, 0..) |v, i| {
+            const name = try stageName(i, c.layers, &name_buf);
+            try w.print("{s}{{\"stage\":\"{s}\",\"ms\":{d:.4}}}", .{ if (i == 0) @as([]const u8, "") else ",", name, v });
+        }
+        try w.print("]}}\n", .{});
+        const file = try std.Io.Dir.cwd().createFile(c.io, path, .{ .truncate = false });
+        defer file.close(c.io);
+        try file.writePositionalAll(c.io, text.written(), try file.length(c.io));
     }
 
     /// `<dir>/rep<N>/stages.json`: the drafter's schema (cuda_draft2_check.zig's `writeStages`), a stage a

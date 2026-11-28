@@ -71,6 +71,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         r.poison();
         r.deinit();
     };
+    // --profile-log: the per-layer event clock records every pass and appends one JSON line a pass.
+    @import("cuda_layer_time.zig").log_file = o.profile_log;
     own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank, o.no_ple);
     own.engine.chunk = chunk;
     // --kv-cache fp8: every stream's caches and the head's are fp8 rows from here (cuda_seq_bytes.zig prices them)
