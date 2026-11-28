@@ -62,9 +62,10 @@ pub const RouteRows = struct {
     }
 
     /// Each row's top_k of its first `experts` logits into picks and weights [rows, slots]; `shared`: slot top_k too.
-    pub fn topk(g: *const RouteRows, s: Stream, l: u64, ld: usize, experts: usize, top_k: usize, picks: u64, wts: u64, slots: usize, rows: usize, shared: bool) !void {
+    pub fn topk(g: *const RouteRows, s: Stream, l: u64, ld: usize, experts: usize, top_k: usize, picks: u64, wts: u64, slots: usize, rows: usize, shared: bool, tail: usize) !void {
         const need = experts + @intFromBool(shared);
         if (experts > most_experts or top_k == 0 or top_k > most_picks or top_k > experts or slots < top_k + @intFromBool(shared) or ld < need) return error.RowShape;
+        if (tail > top_k) return error.RowShape;
         if (rows == 0) return;
         var a: launch_.Args = .{};
         a.add(l);
@@ -73,6 +74,7 @@ pub const RouteRows = struct {
         a.add(wts);
         a.add(@as(i32, @intCast(slots)));
         a.add(@as(i32, @intFromBool(shared)));
+        a.add(@as(i32, @intCast(tail)));
         try launch_.launch(g.topk_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
     }
 };

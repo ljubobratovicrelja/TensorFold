@@ -70,10 +70,12 @@ extern "C" __global__ void __launch_bounds__(128) tf_route_logits_few(const __nv
 // A row's TOPK largest of NE logits (lower id on ties), bf16(e^(l_k - l_0) / sum); `shared`: slot TOPK gated by NE.
 extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __restrict__ L, int NL, int NE, int TOPK,
                                                                int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS,
-                                                               int shared) {
+                                                               int shared, int TAIL) {
     __shared__ float sv[2][NT / 32];
     __shared__ int si[2][NT / 32];
     const int r = blockIdx.x;
+    // TAIL: a narrower top-k for the verify rows (r > 0), the committed row keeping TOPK; 0 keeps TOPK everywhere.
+    const int kk = (TAIL > 0 && r > 0) ? TAIL : TOPK;
     const float* row = L + static_cast<long long>(r) * NL;
     float v[MOST];
 #pragma unroll
@@ -83,7 +85,7 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __re
     }
     float top = 0.0f, total = 0.0f, mine = 0.0f;
     int pick = 0;
-    for (int k = 0; k < TOPK; ++k) {
+    for (int k = 0; k < kk; ++k) {
         float bv = -INFINITY;
         int bi = 0x7fffffff;
 #pragma unroll
@@ -107,8 +109,11 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __re
         }
     }
     if (threadIdx.x < TOPK) {
-        PICK[static_cast<long long>(r) * SLOTS + threadIdx.x] = pick;
-        WTS[static_cast<long long>(r) * SLOTS + threadIdx.x] = rbf(__fdiv_rn(mine, total));
+        const int j = threadIdx.x;
+        // ranks past the narrower kk point at the skip id with no weight, so no expert is read for them
+        const bool live = j < kk;
+        PICK[static_cast<long long>(r) * SLOTS + j] = live ? pick : NE;
+        WTS[static_cast<long long>(r) * SLOTS + j] = live ? rbf(__fdiv_rn(mine, total)) : 0.0f;
     }
     if (shared && threadIdx.x == 0) {
         PICK[static_cast<long long>(r) * SLOTS + TOPK] = NE;
