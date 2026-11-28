@@ -105,10 +105,33 @@ manual start only (as `dgx-flashnext`). Disk: the worktree's `.zig-cache` (34 GB
 prompt/state tier (64 GB), its spill cache (31 GB) and the uv cache (26 GB) were cleared to make
 room; 165 GB free after the download.
 
+## Accuracy against Flash Next (200 items, medium effort, budget 2048, matched seeds)
+
+Same 200-item subset used for the verify-row A/B: 120 MMLU-Pro + 80 TriviaQA, thinking on,
+`--reasoning-effort medium --thinking-budget 2048`, 2,304 max tokens, per-item seeds.
+
+| | MMLU-Pro | TriviaQA |
+| --- | ---: | ---: |
+| Qwen3.8 Flash Next (top-5) | 0.758 | 0.725 |
+| Qwen3.6-35B-A3B NVFP4 | 0.717 | 0.725 |
+| delta | **-4.2 +- 8.2** | **0.0 +- 8.5** |
+
+Neither delta is distinguishable from zero, and neither arm produced an unparseable answer. 25 of
+120 MMLU items and 12 of 80 Trivia items landed on a different answer than Flash Next's — a normal
+amount of sampling disagreement at temperature 1.0. At this n the test cannot resolve a gap smaller
+than about eight points; a larger run would be needed to claim parity rather than fail to reject.
+
+## Serving numbers from the run (journal, 172 requests)
+
+- decode: median **79.1 tok/s** at two concurrent streams (p10 71.2, p90 88.5); 113.0 single-stream.
+- MTP: 6.81 rows drafted per round, **30.5 % accepted**, 3.05 tokens kept per round.
+- prefill, cold 48,533-token prompt: TTFT 11.16 s = **4,348 tok/s** (recipe: 4,975 at 32k, 4,120 at 65k).
+- no errors, no context refusals; median reply latency 30.2 s under four client workers over two slots.
+
 ## Remaining for the decision
 
-Accuracy and agentic runs (steps 6 and 7) have not been done. They are the part that decides
-whether this model replaces Flash Next rather than merely complementing it.
+Accuracy has now been measured (above); the agentic pair (step 7) has not. That is the remaining
+piece that decides whether this model replaces Flash Next rather than complementing it.
 
 
 ## Rollback
