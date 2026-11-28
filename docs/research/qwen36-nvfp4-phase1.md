@@ -136,30 +136,30 @@ piece that decides whether this model replaces Flash Next rather than complement
 
 ## Concurrency x context matrix (4 lanes, 1M window, YaRN 4, fp8 KV)
 
-Client-side measurement, each cell one request per lane fired together, unique prefixes so nothing
-resumed from the prompt cache, thinking off, 256-token caps:
+Engine-reported decode rates (`tok/s` in the serve log, which excludes TTFT and counts tokens, not
+SSE chunks), one request per lane fired together, unique prefixes so nothing resumed from the
+prompt cache, thinking off:
 
 | context | lanes | prefill, per stream | prefill, aggregate | tg per stream |
 | --- | ---: | ---: | ---: | ---: |
-| ~30 tok | 1 / 2 / 4 | — | — | 41.5 / 26.9 / 9.8 |
-| 20k | 1 | 5,241 tok/s | 5,241 | 41.1 |
-| 20k | 2 | 3,485 | 6,970 | 19.0 |
-| 20k | 4 | 1,867 | 7,468 | 9.9 |
-| 100k | 1 | 3,200 | 3,200 | 33.4 |
-| 100k | 2 | 2,069 | 4,138 | 12.0 |
-| 100k | 4 | 1,132 | 4,528 | 2.3 |
+| 20k | 1 | 5,241 tok/s | 5,241 | **101.7** |
+| 20k | 2 | 3,485 | 6,970 | 33.9 / 70.2 |
+| 20k | 4 | 1,867 | 7,468 | 15.6 / 22.9 / 32.7 / 55.0 |
+| 100k | 1 | 3,200 | 3,200 | **86.1** |
+| 100k | 2 | 2,069 | 4,138 | 7.6 / 59.7 |
+| 100k | 4 | 1,132 | 4,528 | 19.1 / 23.3 / 30.2 / 42.1 (128-token cell); 42-47 settled |
 
-Read the prefill column, not the tg one. At 4 x 100k the streams' prefills serialise behind one
-another (client-observed first tokens at 37, 73, 104 and 129 s), so a stream's decode timer is
-dominated by waiting for its peers' prefills: the engine's own per-request numbers for the same
-cell were 5.6 / 8.0 / 14.9 / 43.3 tok/s, the last being the only one that decoded while the box had
-stopped prefilling. Steady-state decode at 100k context is therefore ~40 tok/s single-stream
-(against 113 at short context), and the 256-token cells understate it because a short reply never
-amortises the first round.
+A client that counts streamed chunks rather than tokens understates every tg figure by 2-5x; the
+first version of this table did exactly that and was thrown away.
 
-The shape that matters: **prefill aggregate is flat at ~4.5-7.5k tok/s regardless of lane count**
-(the box is saturated), and decode at long context is ~2.5x slower than at short context purely
-from KV reads.
+The per-stream spread inside a cell is prefill contention, not the model: streams whose prefill
+finishes later decode while their peers are still prefilling, so the last lane to start is the fast
+one (43-47 tok/s at 100k with four lanes, i.e. ~180 tok/s aggregate). Steady state with everything
+settled: ~100 tok/s at 20k, ~86 at 100k — context costs about 15% of decode, not 60%.
+
+**Prefill aggregate is flat at ~4.5-7.5k tok/s regardless of lane count** (the box is saturated):
+four 100k prompts cost ~130 s of wall however you split them, and a cold 1M window would take
+roughly four minutes per lane.
 
 ## A core is burned spinning
 
