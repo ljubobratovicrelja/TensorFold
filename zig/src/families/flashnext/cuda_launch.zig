@@ -433,12 +433,14 @@ pub const Tri = struct {
 
     /// moe._topk_rows: one program, the row's 10 experts and the shared expert.
     pub fn topkRows(t: Tri, logits: u64, pick: u64, wts: u64) !void {
-        try t.topkMany(logits, pick, wts, 1);
+        try t.topkMany(logits, pick, wts, 1, 0);
     }
 
-    /// moe._topk_rows over `rows` rows of [rows, 513] logits: picks and weights [rows, 11].
-    pub fn topkMany(t: Tri, logits: u64, pick: u64, wts: u64, rows: usize) !void {
-        if (t.glue("_topk_rows")) |g| return g.topkMany(t.s, logits, pick, wts, rows);
+    /// moe._topk_rows over `rows` rows of [rows, 513] logits: picks and weights [rows, 11]; `tail` narrows the
+    /// verify rows (all but the first) to that many experts, 0 keeping TOPK on every row.
+    pub fn topkMany(t: Tri, logits: u64, pick: u64, wts: u64, rows: usize, tail: usize) !void {
+        if (t.glue("_topk_rows")) |g| return g.topkMany(t.s, logits, pick, wts, rows, tail);
+        if (tail != 0) return error.NoGlueTail;
         try t.run("_topk_rows", .{ u(rows), 1, 1 }, &.{
             p("L", "*fp32", logits),
             p("PICK", "*i32", pick),

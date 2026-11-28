@@ -24,6 +24,17 @@ const layer_time = @import("cuda_layer_time.zig");
 const probe = @import("cuda_probe.zig");
 
 const layers_n = wt.layers_n;
+/// TF_FLASHNEXT_MOE_VERIFY_TOPK=3|4: the verify rows' routed experts, the committed row keeping all five.
+/// 0 or unset keeps five everywhere. A trial: it verifies against a distribution the checkpoint never makes.
+var verify_topk_cache: ?usize = null;
+fn verifyTopk() usize {
+    if (verify_topk_cache) |v| return v;
+    var v: usize = 0;
+    if (std.c.getenv("TF_FLASHNEXT_MOE_VERIFY_TOPK")) |raw| v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
+    if (v > slots - 1) v = 0;
+    verify_topk_cache = v;
+    return v;
+}
 const linear_n = wt.linear_n;
 const dims = wt.dims;
 const streams = wt.streams;
@@ -564,7 +575,7 @@ pub fn Pass(comptime Tri: type) type {
             if (self.clock) |c| try c.stage(.mlp);
             try self.copy(keep.moe_x, s.mixed, n * dims * 2);
             try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
-            try self.tri.topkMany(s.router_l, s.picks, s.wts, n);
+            try self.tri.topkMany(s.router_l, s.picks, s.wts, n, if (n > 1) verifyTopk() else 0);
             try self.copy(keep.moe_ids, s.picks, pairs * 4);
             try self.copy(keep.moe_wts, s.wts, pairs * 4);
             const e = experts_n + 1;
