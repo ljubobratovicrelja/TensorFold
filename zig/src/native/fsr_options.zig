@@ -4,6 +4,10 @@ pub fn refuse(o: anytype, problem: *[]const u8) bool {
         problem.* = why;
         return true;
     }
+    if (o.noPleRefusal("metal")) |why| {
+        problem.* = why;
+        return true;
+    }
     return false;
 }
 

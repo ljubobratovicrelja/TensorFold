@@ -130,7 +130,7 @@ test "FP8 PLE rows: mapped and positional reads equal the reference dequantizati
     try fixture(tmp.dir, true);
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(path);
-    var g = try ple.Ngram.init(a, io, path);
+    var g = try ple.Ngram.init(a, io, path, false);
     defer g.deinit();
     try std.testing.expectEqual(ple.Format.fp8, g.format);
     const scale: f32 = @bitCast(@as(u32, scale_bits) << 16);
@@ -167,5 +167,5 @@ test "FP8 PLE requires its table scale" {
     try fixture(tmp.dir, false);
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(path);
-    try std.testing.expectError(error.MissingTensor, ple.Ngram.init(a, io, path));
+    try std.testing.expectError(error.MissingTensor, ple.Ngram.init(a, io, path, false));
 }

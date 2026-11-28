@@ -348,11 +348,12 @@ pub const Ngram = struct {
     tables8: [max_shards]ple_fp8.Table = undefined,
     readers: [max_shards]ple_reader.Reader = undefined,
     read_mode: ple_reader.Mode = .mmap,
+    detached: bool = false, // --no-ple: no shard mapped, rows() answers zeros (h + 0 bit-exactly)
     warm_ahead: bool = false,
     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !Ngram {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, no_ple: bool) !Ngram {
         const cfg = try readSpec(gpa, io, model_dir);
         var g: Ngram = .{ .gpa = gpa, .hash = try Hash.init(.{
             .vocab = cfg.vocab,
@@ -365,8 +366,10 @@ pub const Ngram = struct {
             .eos = cfg.eos,
             .ple_dim = cfg.ple_dim,
             .ple_index = cfg.ple_index,
-        }), .scale = 1 };
+        }), .scale = 1, .detached = no_ple };
         errdefer g.deinit();
+        // The hash and the block's geometry are still needed (width, ids, the layer graph); only the rows go.
+        if (no_ple) return g;
         const index_path = try std.fs.path.join(gpa, &.{ model_dir, "model.safetensors.index.json" });
         defer gpa.free(index_path);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, index_path, gpa, .limited(1 << 26));
@@ -441,6 +444,7 @@ pub const Ngram = struct {
 
     /// With TF_FLASHNEXT_TABLE_WARM=1, the table read ahead into the page cache after load, so a cold prompt reads RAM.
     pub fn warm(g: *Ngram) void {
+        if (g.detached) return; // no shard is mapped to read ahead
         // the startup check refused every malformed value already, so a plain default stands here
         const on = @import("sys").environment.read(bool, "TF_FLASHNEXT_TABLE_WARM", false) catch false;
         if (@import("builtin").os.tag != .linux or !on) return;
@@ -514,6 +518,19 @@ pub const Ngram = struct {
         const heads = g.hash.heads;
         const w = g.width();
         if (history.len != g.hash.n - 1 or out.len != tokens.len * w or xs.len != out.len / 32) return error.UnexpectedTensor;
+        if (g.detached) {
+            // --no-ple: the block still runs, on a zero table: σ(0)·0 through the conv is 0, so h stays h.
+            @memset(out, 0);
+            @memset(xs, 0);
+            var hist: [max_n]i64 = undefined;
+            @memcpy(hist[0..history.len], history);
+            for (tokens) |token| {
+                for (0..history.len - 1) |i| hist[i] = hist[i + 1];
+                hist[history.len - 1] = token;
+            }
+            @memcpy(history, hist[0..history.len]);
+            return;
+        }
         const items = tokens.len * heads;
         const ids = try g.gpa.alloc(i64, items);
         defer g.gpa.free(ids);
@@ -569,6 +586,32 @@ test "a fresh window hashes token 7 into sixteen rows" {
     const loc = try h.locate(ids[0]);
     try std.testing.expectEqual(@as(usize, 1), loc.shard);
     try std.testing.expectEqual(@as(usize, 427641), loc.local);
+}
+
+test "a detached table answers zero rows and still advances the history" {
+    var g: Ngram = undefined;
+    g.detached = true;
+    g.hash = try Hash.init(.{
+        .vocab = 248320,
+        .ngram = 3,
+        .per = 8,
+        .base = 20_000_000,
+        .divisor = 128,
+        .shards = 128,
+        .seed = 1234,
+        .eos = 248044,
+        .ple_dim = 2560,
+        .ple_index = 0,
+    });
+    var history = [_]i64{ 248044, 11 };
+    const w = g.width();
+    var out: [2 * 2560]u16 = undefined;
+    var xs: [2 * (2560 / 32)]f32 = undefined;
+    try g.rows(&history, &.{ 7, 8 }, &out, &xs);
+    for (out) |v| try std.testing.expectEqual(@as(u16, 0), v);
+    for (xs) |v| try std.testing.expectEqual(@as(f32, 0), v);
+    try std.testing.expectEqualSlices(i64, &.{ 7, 8 }, &history);
+    try std.testing.expectEqual(@as(usize, 2560), w);
 }
 
 test {

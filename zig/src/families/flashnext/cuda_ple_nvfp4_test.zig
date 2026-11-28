@@ -66,7 +66,7 @@ test "NVFP4 mapped PLE rows equal token decode across prompt chunks and threaded
     try fixture(tmp.dir, true);
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(path);
-    var g = try ple.Ngram.init(a, io, path);
+    var g = try ple.Ngram.init(a, io, path, false);
     defer g.deinit();
     try std.testing.expectEqual(@as(usize, 1), g.files.items.len);
     var tokens: [64]u32 = undefined;
@@ -107,7 +107,7 @@ test "NVFP4 PLE requires its global table scale" {
     try fixture(tmp.dir, false);
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(path);
-    try std.testing.expectError(error.MissingTensor, ple.Ngram.init(a, io, path));
+    try std.testing.expectError(error.MissingTensor, ple.Ngram.init(a, io, path, false));
 }
 
 test "PLE gather: NVFP4 pool and caller preserve every output byte at partition edges" {
@@ -116,7 +116,7 @@ test "PLE gather: NVFP4 pool and caller preserve every output byte at partition 
     try fixture(tmp.dir, true);
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(path);
-    var g = try ple.Ngram.init(a, io, path);
+    var g = try ple.Ngram.init(a, io, path, false);
     defer g.deinit();
     var tokens: [513]u32 = undefined;
     for (&tokens, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % 100);
@@ -148,7 +148,7 @@ test "PLE positional reads: mapped bytes, pool callers and short reads preserve 
     try fixture(tmp.dir, true);
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(path);
-    var g = try ple.Ngram.init(a, io, path);
+    var g = try ple.Ngram.init(a, io, path, false);
     defer g.deinit();
     const tokens = [_]u32{ 7, 7, 12, 7, 3, 9, 12, 7, 1 };
     var want: [tokens.len * 32]u16 = undefined;

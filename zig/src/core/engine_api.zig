@@ -286,6 +286,12 @@ pub const Open = struct {
             return "--ssd-experts requires a positive finite GiB budget below 2^33";
         return null;
     }
+    /// --no-ple is implemented by the native CUDA Flash Next engine alone; elsewhere the flag would be silently ignored.
+    pub fn noPleRefusal(o: Open, backend: []const u8) ?[]const u8 {
+        if (!o.no_ple) return null;
+        if (std.mem.eql(u8, backend, "cuda") and std.mem.eql(u8, o.model_type, "qwen4_exp")) return null;
+        return "--no-ple detaches Flash Next's n-gram table and is a native CUDA flag; serve without it here";
+    }
     dir: []const u8,
     model_type: []const u8,
     context: ?i64 = null,
@@ -296,6 +302,8 @@ pub const Open = struct {
     /// Submit the two independent CFG sequences in one Metal command buffer, not vectorized GEMM.
     cfg_batched: bool = false,
     lanes: u32 = 8,
+    /// --no-ple: Flash Next's layer-1 n-gram embedding table is not mapped; its block runs on zero rows.
+    no_ple: bool = false,
     /// --parallel named a number: an engine whose memory fits fewer streams refuses instead of serving fewer.
     lanes_fixed: bool = false,
     drafts: bool = true,

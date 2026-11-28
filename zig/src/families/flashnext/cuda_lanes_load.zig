@@ -71,7 +71,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         r.poison();
         r.deinit();
     };
-    own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank);
+    own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank, o.no_ple);
     own.engine.chunk = chunk;
     // --kv-cache fp8: every stream's caches and the head's are fp8 rows from here (cuda_seq_bytes.zig prices them)
     own.engine.kv8 = o.kv8;
