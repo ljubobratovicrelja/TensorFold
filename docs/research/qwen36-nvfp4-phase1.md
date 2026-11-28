@@ -70,6 +70,47 @@ These are the prior's numbers; Phase 1 replaces them with our own on this box.
 - Serving both models at once (77.5 + 20.3 GiB plus caches) is tight; the two services are not
   meant to run together in Phase 1.
 
+## Phase 1 results (measured 2026-11-28 on gx10, branch `qwen36-nvfp4`)
+
+Served from `~/Models/qwen36-35b-nvfp4` (22 GB on disk, 20.74 GiB resident, 26.0 s load) with
+`--drafter <checkpoint>` (its own MTP layer), `--kv-cache fp8`, one stream.
+
+Drafted replies equal serial ones byte for byte (the Fibonacci smoke test, 200 tokens, identical).
+
+Speed, three prompts x 512 tokens x median of 3, thinking low:
+
+| | code | prose | chat |
+| --- | ---: | ---: | ---: |
+| NVFP4 + MTP | **127.2** | **95.8** | **113.0** tok/s |
+| NVFP4 serial (`"draft": false`) | 66.3 | 66.4 | 66.2 |
+
+Median 113.0 tok/s against Flash Next's 57.5 on the same bench — 1.96x, inside the 100-120 target.
+
+Thinking budget sweep (same prompts, 2 reps each, thinking low):
+
+| budget | code | prose | chat | chat answer |
+| --- | ---: | ---: | ---: | --- |
+| 256 | 16.4 s / 2048 tok | 20.3 s / 1890 | 10.6 s / 1198 | 15 pens, 45 EUR |
+| 512 | 17.0 s / 2048 | 21.0 s / 2048 | 8.8 s / 990 | 15 pens, 45 EUR |
+| 1024 | 16.4 s / 2048 | 20.5 s / 2048 | 13.0 s / 1516 | 15 pens, 45 EUR |
+
+The model spends whatever budget it is given on these prompts (reasoning tokens came back at
+exactly budget+1 in every case) and the arithmetic answer was identical at all three, so the cap
+buys wall time and nothing else. It does not always spend it: a one-line question used 138 tokens
+against the same ceiling. The service therefore runs `--thinking --reasoning-effort low
+--thinking-budget 512`.
+
+Service: `~/.config/systemd/user/dgx-qwen36.service`, `:8006`, `--context 65536 --parallel 2`,
+manual start only (as `dgx-flashnext`). Disk: the worktree's `.zig-cache` (34 GB), the Flash Next
+prompt/state tier (64 GB), its spill cache (31 GB) and the uv cache (26 GB) were cleared to make
+room; 165 GB free after the download.
+
+## Remaining for the decision
+
+Accuracy and agentic runs (steps 6 and 7) have not been done. They are the part that decides
+whether this model replaces Flash Next rather than merely complementing it.
+
+
 ## Rollback
 
 `dgx-flashnext` is stopped by Relja's hand. Phase 1 touches no service unit and no default flag;
