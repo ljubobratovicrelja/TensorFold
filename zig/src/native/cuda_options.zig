@@ -10,6 +10,7 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
     if (@hasField(F.Options, "lanes")) opts.lanes = o.lanes;
     if (@hasField(F.Options, "lanes_fixed")) opts.lanes_fixed = o.lanes_fixed;
     if (@hasField(F.Options, "no_ple")) opts.no_ple = o.no_ple;
+    if (@hasField(F.Options, "profile_log")) opts.profile_log = o.profile_log;
     if (@hasField(F.Options, "one_stream")) opts.one_stream = o.lanes == 1;
     if (@hasField(F.Options, "rank")) {
         opts.tp = @intCast(o.tp);

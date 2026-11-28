@@ -304,6 +304,8 @@ pub const Open = struct {
     lanes: u32 = 8,
     /// --no-ple: Flash Next's layer-1 n-gram embedding table is not mapped; its block runs on zero rows.
     no_ple: bool = false,
+    /// --profile-log: write a per-pass stage-timing JSON line here (Flash Next's event profiler).
+    profile_log: ?[]const u8 = null,
     /// --parallel named a number: an engine whose memory fits fewer streams refuses instead of serving fewer.
     lanes_fixed: bool = false,
     drafts: bool = true,
