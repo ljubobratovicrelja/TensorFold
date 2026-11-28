@@ -179,6 +179,25 @@ threads idle while the GPU reports 96 % utilisation: the completion wait is a bu
 blocking one. One full core per busy service on this box — and a visible share of the SoC heat
 (~95 C sustained during the 4 x 100k cells).
 
+## Serving configuration (final, 2026-11-28)
+
+`dgx-qwen36.service` serves on **:8005** (the port Flash Next held), 4 lanes, 1M window, YaRN 4,
+fp8 KV, thinking budget 2048, `--vision --vision-image-tokens 16384 --vision-max-images 4`, and the
+checkpoint's own MTP layer as drafter. Disk tier left off deliberately: 1M a lane does not need it.
+
+`dgx-flashnext.service` is stopped; starting it would collide on 8005. The decision is that the box
+never serves both models.
+
+Vision verified: a 640x240 PNG reading "code word: PLUMBUS" answered `PLUMBUS` in 189 prompt tokens
+(the tower is bf16, excluded from the FP4 quantisation by the checkpoint's own config). Only WebP
+is unavailable — the loader warns that `libwebpdecoder.so.3` is missing; PNG and JPEG are fine.
+
+Hermes: the provider `qwen-next` was renamed **`tensorfold`** and both model ids are listed by the
+server (`qwen3.6-35b-a3b`, `qwen-3.6-35b`). A Hermes provider is a single base_url — per-model
+`base_url` under `models:` is ignored (verified: a bogus model name still answered, i.e. the CLI
+fell back to OpenRouter) — so two ports could never share one group; serving both from 8005 is what
+makes one group possible.
+
 ## Rollback
 
 `dgx-flashnext` is stopped by Relja's hand. Phase 1 touches no service unit and no default flag;
