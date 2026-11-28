@@ -47,3 +47,34 @@ accepted tokens against the top-5 path on a fixed corpus.
 Implementation: `TF_FLASHNEXT_MOE_VERIFY_TOPK=3|4` (0 or unset = off) cuts the router's top-k for rows
 1..n-1 inside `tf_route_topk`, the dropped ranks pointing at the skip id so no expert is read. With the
 flag off the kernel's arguments and arithmetic are unchanged.
+
+## Measured: the speed is real, the accuracy is not free
+
+Profiler, one prompt, 128 tokens, gate-up + down per layer (`--profile-log`):
+
+| rows | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mlp off (ms) | 0.176 | 0.204 | 0.222 | 0.252 | 0.272 | 0.316 | 0.360 | 0.357 |
+| mlp top-3 (ms) | 0.175 | 0.187 | 0.196 | 0.219 | 0.240 | 0.254 | 0.284 | 0.285 |
+| delta | −0.6 % | −8 % | −12 % | −13 % | −12 % | −20 % | −21 % | −20 % |
+
+Whole pass 57.4 → 51.7 ms; mlp 0.524 → 0.407 ms/layer. Decode passes for 128 tokens: 186 (off) vs 187
+(top-3) — **acceptance unchanged**.
+
+Accuracy: 196 MMLU-Pro + 148 TriviaQA, two seeds, per-item seeds matched across arms, T=1.0/top_p .95/
+top_k 20, thinking off, 32 tokens, `--parallel 1`.
+
+| seed | set | top-5 | top-4 | top-3 |
+|---|---|---:|---:|---:|
+| 0 | MMLU-Pro | 0.577 | 0.536 (−4.1 ±4.7) | 0.505 (−7.1 ±5.4) |
+| 0 | TriviaQA | 0.777 | 0.777 (0.0 ±5.0) | 0.703 (−7.4 ±6.0) |
+| 1 | MMLU-Pro | 0.556 | 0.536 (−2.0 ±4.0) | 0.439 (−11.7 ±5.3) |
+| 1 | TriviaQA | 0.757 | 0.730 (−2.7 ±5.3) | 0.689 (−6.8 ±5.5) |
+
+Top-3 is a real loss: −7 to −12 points on both sets, both seeds, CIs excluding zero. Top-4 is a consistent
+but individually insignificant 1–3 points. Both are rejected: ~4–10 % of a pass is not worth it, and the
+reason is structural — accepted drafts emit tokens, so the verify rows' distribution is not a private
+detail of the check.
+
+Verdict: keep top-5 on every row. The flag stays as an off-by-default instrument for future routing work.
+
