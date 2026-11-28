@@ -134,6 +134,40 @@ Accuracy has now been measured (above); the agentic pair (step 7) has not. That 
 piece that decides whether this model replaces Flash Next rather than complementing it.
 
 
+## Concurrency x context matrix (4 lanes, 1M window, YaRN 4, fp8 KV)
+
+Client-side measurement, each cell one request per lane fired together, unique prefixes so nothing
+resumed from the prompt cache, thinking off, 256-token caps:
+
+| context | lanes | prefill, per stream | prefill, aggregate | tg per stream |
+| --- | ---: | ---: | ---: | ---: |
+| ~30 tok | 1 / 2 / 4 | — | — | 41.5 / 26.9 / 9.8 |
+| 20k | 1 | 5,241 tok/s | 5,241 | 41.1 |
+| 20k | 2 | 3,485 | 6,970 | 19.0 |
+| 20k | 4 | 1,867 | 7,468 | 9.9 |
+| 100k | 1 | 3,200 | 3,200 | 33.4 |
+| 100k | 2 | 2,069 | 4,138 | 12.0 |
+| 100k | 4 | 1,132 | 4,528 | 2.3 |
+
+Read the prefill column, not the tg one. At 4 x 100k the streams' prefills serialise behind one
+another (client-observed first tokens at 37, 73, 104 and 129 s), so a stream's decode timer is
+dominated by waiting for its peers' prefills: the engine's own per-request numbers for the same
+cell were 5.6 / 8.0 / 14.9 / 43.3 tok/s, the last being the only one that decoded while the box had
+stopped prefilling. Steady-state decode at 100k context is therefore ~40 tok/s single-stream
+(against 113 at short context), and the 256-token cells understate it because a short reply never
+amortises the first round.
+
+The shape that matters: **prefill aggregate is flat at ~4.5-7.5k tok/s regardless of lane count**
+(the box is saturated), and decode at long context is ~2.5x slower than at short context purely
+from KV reads.
+
+## A core is burned spinning
+
+`top -H` during the matrix shows the server's main thread at 99.9 % CPU with its eight other
+threads idle while the GPU reports 96 % utilisation: the completion wait is a busy poll, not a
+blocking one. One full core per busy service on this box — and a visible share of the SoC heat
+(~95 C sustained during the 4 x 100k cells).
+
 ## Rollback
 
 `dgx-flashnext` is stopped by Relja's hand. Phase 1 touches no service unit and no default flag;
