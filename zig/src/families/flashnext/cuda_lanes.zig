@@ -7,6 +7,7 @@ const weights = @import("cuda_prompt_wt.zig");
 const mtp = @import("cuda_mtp.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
 const lanes_draft = @import("cuda_lanes_draft.zig");
+const depth_rule = @import("drafts.zig");
 const snap = @import("cuda_snap.zig");
 const ranks = @import("cuda_rank_engine.zig");
 const Glue = @import("cuda_glue.zig").Glue;
@@ -147,6 +148,8 @@ pub fn Namespace(comptime Tri: type) type {
             seq: prompt.Seq,
             draft: ?mtp.Draft = null,
             chain: mtp.Chain = .{},
+            /// TF_FLASHNEXT_ADAPTIVE_DEPTH: the width its next round may draft at, by how many of the last landed.
+            rule: ?depth_rule.DepthRule = null,
             /// The prompt's next row while its pass runs a chunk a call; null once the prompt is in.
             filled: ?usize = 0,
             /// Where its caches came from: the pool's lanes, or its own (the one a pool leaves beside it).
@@ -174,6 +177,8 @@ pub fn Namespace(comptime Tri: type) type {
             depth: usize = mtp.default_depth,
             depth_greedy: usize = mtp.default_depth_greedy,
             confidence: f64 = mtp.default_confidence,
+            /// TF_FLASHNEXT_ADAPTIVE_DEPTH=1, read at load: a lane's round may narrow below the configured depth.
+            adaptive: bool = false,
             /// A captured Triton set (TENSORFOLD_CUDA_KERNELS) for comparison, else null: our own glue.
             set: ?cuda.aot.Set = null,
             glue: Glue,
@@ -689,6 +694,11 @@ pub fn Namespace(comptime Tri: type) type {
                 if (path.len == 0 or path.len > w.rows()) return error.CannotRewind;
                 for (path, 0..) |r, i| if (r != i) return error.CannotRewind;
                 const l = try self.lane(w.stream);
+                // the drafts it offered last round and the ones this window kept: the row it committed is no draft
+                if (l.rule) |*g| {
+                    const offered = l.chain.n;
+                    if (offered > 0) g.update(offered, @min(offered, path.len - 1));
+                }
                 if (l.draft) |*d| try self.ops().rollback(&l.seq, d, path.len) else if (path.len != w.rows()) return error.CannotRewind;
             }
         }
@@ -706,6 +716,7 @@ pub fn Namespace(comptime Tri: type) type {
                 if (ri < batched.len and batched[ri]) continue;
                 if (r.lanes != null) return error.TreesNotBuilt;
                 const l = try self.lane(r.stream);
+                if (l.rule == null and self.adaptive) l.rule = lanes_draft.governed(self);
                 const d = if (l.draft) |*x| x else return error.NoDraftHead;
                 // the window's kept rows: rollback is idempotent, so a later keep finds it done
                 if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else {
@@ -713,7 +724,8 @@ pub fn Namespace(comptime Tri: type) type {
                 }
                 if (r.position != l.seq.fed + 1) return error.PositionMismatch;
                 // the window's rows past the cache's room cannot run: fewer drafts there
-                const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
+                var count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
+                if (l.rule) |*g| count = @min(count, g.pick());
                 if (r.rows) |path| {
                     for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
                     if (r.follow.len < path.len) return error.PositionMismatch;

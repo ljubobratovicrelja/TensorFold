@@ -101,6 +101,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         const greedy = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS_GREEDY", mtp.default_depth_greedy);
         own.depth_greedy = @max(1, @min(mtp.max_chain, greedy));
         own.confidence = try @import("sys").environment.read(f64, "TF_FLASHNEXT_CONFIDENCE", mtp.default_confidence);
+        // TF_FLASHNEXT_ADAPTIVE_DEPTH: each lane's round width follows how many of its drafts landed.
+        // Close in effect to --mtp-confidence below it: the confidence stop already narrows most rounds, so
+        // this governor mostly re-derives that; it is off by default and worth only a measured trial.
+        own.adaptive = try @import("sys").environment.read(bool, "TF_FLASHNEXT_ADAPTIVE_DEPTH", false);
     }
     errdefer if (own.head) |h| h.deinit();
     @import("cuda_prompt_wt.zig").dropPageCache(io, dir, e.ngram.files.items);

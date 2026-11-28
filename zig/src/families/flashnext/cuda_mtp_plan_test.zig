@@ -2,6 +2,10 @@
 const std = @import("std");
 const plan = @import("cuda_mtp_plan.zig");
 
+test {
+    _ = @import("drafts.zig"); // the decode's depth rule and its governed rung
+}
+
 test "Flash Next head plan: a 64-row chunk with two one-row heads and four 16-row paths fits" {
     const admitted = 64;
     const rows = [_]usize{ 1, 1, 16, 16, 16, 16 };
