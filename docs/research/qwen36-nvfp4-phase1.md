@@ -161,6 +161,17 @@ settled: ~100 tok/s at 20k, ~86 at 100k — context costs about 15% of decode, n
 four 100k prompts cost ~130 s of wall however you split them, and a cold 1M window would take
 roughly four minutes per lane.
 
+### Prefill starves decode (measured, ignore_eos so every lane runs its full 512 tokens)
+
+Four lanes at 100k, all forced to 512 tokens: ttft 37.1 / 72.0 / 102.6 / 126.9 s, decode
+97.3 / 64.5 / 35.1 / 11.3 s -> 5.2 / 7.9 / 14.6 / 45.1 tok/s, all finishing at ~134-138 s. Each
+lane's rate is low in proportion to how much of its decoding overlapped another lane's prefill;
+the last lane, which decoded only after the prefills finished, runs 45.1 tok/s. So 4-lane steady
+state is ~45 tok/s per stream (~180 aggregate) at 100k, against 86-90 for a single lane, and a new
+long prompt stalls the other lanes' decoding for the whole of its prefill (~30-90 s at 100k).
+The qwen3_5 CUDA path has no chunk-interleaved prefill; the Python engine's 1,024-token rounds
+while others decode are the behaviour the native path would need.
+
 ## A core is burned spinning
 
 `top -H` during the matrix shows the server's main thread at 99.9 % CPU with its eight other
