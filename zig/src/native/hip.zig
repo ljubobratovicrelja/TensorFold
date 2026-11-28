@@ -270,6 +270,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
+    if (o.noPleRefusal("hip")) |why| {
+        problem.* = why;
+        return null;
+    }
     inline for (registry) |F| {
         if (fam.reads(F, o.model_type)) return openWith(F, a, gpa, io, o, problem);
     }

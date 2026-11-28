@@ -186,6 +186,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
+    if (o.noPleRefusal("xpu")) |why| {
+        problem.* = why;
+        return null;
+    }
     if (o.rope_yarn != null) { // every XPU family, Nemotron's included: none ropes with YaRN
         problem.* = "--rope-yarn: the native Intel GPU engine has no YaRN rope; serve without --rope-yarn, or on CUDA";
         return null;

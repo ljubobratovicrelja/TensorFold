@@ -154,9 +154,9 @@ pub const Engine = struct {
     /// During a round of taught and untaught streams: its rows' pocket scales (0 on an untaught row); 0: none.
     taught_rows: u64 = 0,
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
-        return initRank(gpa, io, driver, stream, model_dir, 1, 0);
+        return initRank(gpa, io, driver, stream, model_dir, 1, 0, false);
     }
-    pub fn initRank(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8, world: usize, rank: usize) !*Engine {
+    pub fn initRank(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8, world: usize, rank: usize, no_ple: bool) !*Engine {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
         // refused before anything loads: a bad TF_FLASHNEXT_CHUNK leaves no module or buffer behind
@@ -246,7 +246,8 @@ pub const Engine = struct {
         for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
         if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
         e.store.loaded(); // every layer is on the device: no pinned staging, borrowed plane or open shard while serving
-        e.ngram = try ple.Ngram.init(gpa, io, e.model_dir);
+        e.ngram = try ple.Ngram.init(gpa, io, e.model_dir, no_ple);
+        if (no_ple) std.log.info("flashnext: --no-ple: the n-gram table is detached; layer 1's block runs on zeros", .{});
         errdefer e.ngram.deinit();
         e.batch_k = try batch.Kernels.load(driver);
         e.batch_s = null;
