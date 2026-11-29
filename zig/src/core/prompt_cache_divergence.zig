@@ -1,9 +1,46 @@
 //! Diagnose a re-rendered reply without changing exact-prefix lookup or restore.
+//!
+//! `TENSORFOLD_CACHE_TRACE=1` reports, per request, where the prompt first disagrees with the
+//! kept states: the kept positions, the resumed one, and the token index of the first difference.
+//! A total miss reports the longest common prefix any kept state shares with the request, which is
+//! where the client's bytes changed.
 const std = @import("std");
 const pc = @import("prompt_cache.zig");
 const modes = @import("cache_modes.zig");
 
 pub const Difference = struct { at: usize, kept: u32, request: u32 };
+
+var traced: ?bool = null;
+
+/// TENSORFOLD_CACHE_TRACE: 1, on or true turns the per-request report on; anything else leaves it off.
+fn traceEnabled() bool {
+    if (traced) |t| return t;
+    const on = blk: {
+        const raw = std.c.getenv("TENSORFOLD_CACHE_TRACE") orelse break :blk false;
+        const v = std.mem.span(raw);
+        break :blk std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "on") or std.mem.eql(u8, v, "true");
+    };
+    traced = on;
+    return on;
+}
+
+fn common(kept: []const u32, request: []const u32) usize {
+    const n = @min(kept.len, request.len);
+    return std.mem.indexOfDiff(u32, kept[0..n], request[0..n]) orelse n;
+}
+
+fn logPositions(s: *const pc.Store) void {
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    var shown: usize = 0;
+    for (s.by_position.items) |e| {
+        if (e.expired or shown == 16) continue;
+        shown += 1;
+        const piece = std.fmt.bufPrint(buf[n..], "{s}{d}", .{ if (n == 0) "" else ",", e.at }) catch break;
+        n += piece.len;
+    }
+    std.log.info("prompt cache trace: {d} kept positions [{s}]", .{ s.by_position.items.len, buf[0..n] });
+}
 
 pub fn find(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span, from: ?*const pc.Entry) ?Difference {
     const resumed = from orelse return null;
@@ -19,11 +56,51 @@ pub fn find(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span, 
     return null;
 }
 
+/// The longest common prefix any kept state shares with the request, and whose it is (a total miss).
+const Best = struct { at: usize, of: u32, kept: ?u32, request: ?u32 };
+
+fn bestCommon(s: *const pc.Store, prompt: []const u32) ?Best {
+    var best: ?Best = null;
+    for (s.by_position.items) |e| {
+        if (e.expired or e.shared or e.tokens.len == 0) continue;
+        const at = common(e.tokens, prompt);
+        if (best == null or at > best.?.at) best = .{
+            .at = at,
+            .of = e.at,
+            .kept = if (at < e.tokens.len) e.tokens[at] else null,
+            .request = if (at < prompt.len) prompt[at] else null,
+        };
+    }
+    return best;
+}
+
 pub fn report(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span, from: ?*const pc.Entry) void {
-    if (!@import("builtin").is_test and !std.log.logEnabled(.debug, .default)) return;
-    const d = find(s, prompt, spans, from) orelse return;
+    const testing = @import("builtin").is_test;
+    if (!testing and !traceEnabled() and !std.log.logEnabled(.debug, .default)) return;
+    const resumed = from orelse {
+        if (testing) return;
+        logPositions(s);
+        const b = bestCommon(s, prompt) orelse {
+            std.log.info("prompt cache trace: {d} tokens, no kept state; cold", .{prompt.len});
+            return;
+        };
+        std.log.info(
+            "prompt cache trace: {d} tokens, no kept state resumed; longest common prefix {d} with the state at {d} (kept {?d} vs request {?d})",
+            .{ prompt.len, b.at, b.of, b.kept, b.request },
+        );
+        return;
+    };
+    const d = find(s, prompt, spans, resumed) orelse {
+        if (testing) return;
+        logPositions(s);
+        std.log.info(
+            "prompt cache trace: {d} tokens, resumed at {d}; no longer kept state disagrees", .{ prompt.len, resumed.at });
+        return;
+    };
     const fmt = "prompt cache: saved reply diverges at {d}: kept token {d}, request token {d}; resuming at {d}";
-    const args = .{ d.at, d.kept, d.request, from.?.at };
-    if (@import("builtin").is_test) return @import("prompt_cache_note.zig").hear(fmt, args);
-    std.log.debug(fmt, args);
+    const args = .{ d.at, d.kept, d.request, resumed.at };
+    if (testing) return @import("prompt_cache_note.zig").hear(fmt, args);
+    std.log.info("prompt cache trace: {d} tokens, resumed at {d};", .{ prompt.len, resumed.at });
+    logPositions(s);
+    std.log.info(fmt, args);
 }
