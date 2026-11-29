@@ -64,4 +64,6 @@ pub fn rows(e: *E.Engine, router: u64, layer: cuda.experts.Layer, x: u64, out: u
         try grouped.decode(e.stream, .down_f32, act_in, layer, plan, s.y, items, pairs, tile, -1);
     }
     try e.moe.combine(e.stream, s.y, !wide or nvfp4, s.wts, out, total, slots, g.hidden, params);
+    // stage 1 telemetry: the row's fingerprint leaves the scratch before the next layer's route overwrites it
+    if (e.neuron) |n| if (!wide) try n.rowsDone(e, s.picks, s.wts, s.act, total);
 }

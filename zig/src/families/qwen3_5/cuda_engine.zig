@@ -154,6 +154,8 @@ pub const Engine = struct {
     logits: u64,
     mt2: @import("cuda_mt2.zig").Mt2,
     routed: routed.Scratch = .{}, // qwen3_5_moe's routed rows
+    /// TENSORFOLD_NEURON_TRACE: the routed rows' fingerprint spool per stream (cuda_neuron.zig); null, off.
+    neuron: ?*@import("cuda_neuron.zig").Capture = null,
     amax: u64, // the argmax slices' bests: most_verify rows of argmaxSlices(vocab) (f32, i32)
     picks: u64, // drawRows' slice scratch: most_verify rows of cuda.sample.Draws.row_scratch
     // per-forward tables (ids, segments, rows' segment, parent and ancestors, the draws' rules) staged in pinned memory
@@ -289,6 +291,10 @@ pub const Engine = struct {
             try weights.load(e, &ck, &stage);
         }
         if (e.mo) |*m| try m.reserveParts(e);
+        e.neuron = try @import("cuda_neuron.zig").Capture.open(e);
+        errdefer if (e.neuron) |n| n.deinit();
+        // the spool is host memory, so `streamBytes` and the device ledger are untouched: it costs a lane no window
+        if (e.neuron) |n| std.log.info("neuron trace: {d} KiB a stream's spool over {d} layers, host memory", .{ n.bytes() / 1024, n.layers });
         try @import("cuda_engine_tail.zig").finish(e, io, started);
         return e;
     }
@@ -323,6 +329,7 @@ pub const Engine = struct {
         while (it.next()) |x| x.deinit();
         e.graphs.deinit(e.gpa);
         e.penalties.deinit(e.gpa);
+        if (e.neuron) |n| n.deinit();
         e.host_logits.free();
         e.staged.free();
         e.tables.free();
@@ -463,6 +470,8 @@ pub const Engine = struct {
             segs[i] = stagedSeg(p.cache, e, p.cache.len, row0, p.rows, p.undo);
             row0 += p.rows;
         }
+        // stage 1 telemetry: every row's absolute position and spool, before the forward writes a fingerprint
+        if (e.neuron) |n| if (record) try n.stage(parts, total);
         if (keep == .draws) {
             const rules = std.mem.bytesAsSlice(cuda.sample.Rule, st[rules_at..][0 .. total * @sizeOf(cuda.sample.Rule)]);
             const meta = std.mem.bytesAsSlice(c_int, st[meta_at..][0 .. total * 4]);
@@ -504,7 +513,8 @@ pub const Engine = struct {
         }
         e.features = if (images) |im| im.features else 0;
         defer e.features = 0;
-        if (g.whole == 0) try e.launchShape(shape) else try stage_fwd.run(e, shape, total);
+        // capture reads the routed scratch every layer: a replay would run the whole pass inside one graph
+        if (g.whole != 0) try stage_fwd.run(e, shape, total) else if (e.neuron != null) try e.body(shape) else try e.launchShape(shape);
         for (parts) |p| p.cache.advanced(p.rows, record, p.undo);
         if (!g.heads) return recurrent.completed(e); // a stage without the head: no logits to keep
         if (e.held) |h| return h.hold(st, shape, total); // rank 0 with rounds in flight: its head runs at `land`

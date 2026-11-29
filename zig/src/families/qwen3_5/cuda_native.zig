@@ -26,6 +26,7 @@ const be = lanes.backend;
 pub const round_timing = @import("cuda_round_timing.zig");
 pub const vision = @import("cuda_vision.zig");
 pub const slide = @import("cuda_slide.zig");
+const neuron = @import("cuda_neuron.zig");
 pub const linked = slide.linked;
 
 pub const model_type = "qwen3_5";
@@ -197,8 +198,10 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
     const timing_on = round_timing.Trace.enabled();
     const trace = try round_timing.Trace.create(gpa, timing_on and e.g.hidden == 5120 and e.g.layers == 64 and e.g.experts == 0);
     errdefer if (trace) |x| gpa.destroy(x);
+    const neuron_sink = try neuron.Sink.open(gpa, io, dir, null);
+    errdefer if (neuron_sink) |s| s.destroy();
     const l = try gpa.create(Lanes);
-    l.* = .{ .gpa = gpa, .io = io, .e = e, .capacity = o.context, .page_tokens = page_tokens, .engine_paged = engine_paged, .page_test = page_test, .share_snaps = share_snaps, .cost_context = ctx, .startup = e.startup, .vision = v, .target = undefined, .timing_on = timing_on, .trace = trace };
+    l.* = .{ .gpa = gpa, .io = io, .e = e, .capacity = o.context, .page_tokens = page_tokens, .engine_paged = engine_paged, .page_test = page_test, .share_snaps = share_snaps, .cost_context = ctx, .startup = e.startup, .vision = v, .target = undefined, .timing_on = timing_on, .trace = trace, .neuron = neuron_sink };
     l.target = .{ .e = e, .caches = &l.caches, .seen = &l.seen, .device = try ctx.attribute(.integrated) != 0, .window = o.context };
     return .{
         .learns = if (o.slide) e else null,
@@ -306,6 +309,8 @@ pub const Lanes = struct {
     fills: std.AutoHashMapUnmanaged(*lanes.Stream, Fill) = .empty,
     /// The readout readout streams fill (none: they are refused) and each one's state, from its first piece to release.
     readout: readout.Side = .{},
+    /// TENSORFOLD_NEURON_TRACE: the session's JSONL of accepted tokens' routing fingerprints; null, off.
+    neuron: ?*neuron.Sink = null,
 
     fn deinit(self: *Lanes) void {
         self.readout.deinit(self.gpa, self.e); // drained and closed before any cache a pending piece writes goes
@@ -321,6 +326,10 @@ pub const Lanes = struct {
         while (fills.next()) |f| f.deinit();
         self.fills.deinit(self.gpa);
         if (self.prefix) |x| x.deinit(); // its pages back to the pool before the pool goes
+        if (self.neuron) |s| {
+            s.publish() catch |err| std.log.warn("neuron trace: {s} not published: {s} ({d} lines buffered)", .{ s.path, @errorName(err), s.lines });
+            s.destroy();
+        }
         if (self.pages) |p| p.deinit();
         if (self.vision) |v| v.deinit();
         self.e.deinit();
@@ -537,6 +546,8 @@ pub const Lanes = struct {
             const cache = try self.cacheOf(w.stream);
             if (cache.last == null) continue; // already kept: nothing to roll back
             try cache.keep(self.e, path);
+            // stage 1 telemetry: the accepted rows only, so the JSONL is the visible reply and nothing else
+            if (self.neuron) |sink| sink.kept(self.e, cache, w, path) catch |err| std.log.warn("neuron trace: {s}: {s}", .{ @errorName(err), sink.path });
         }
     }
 
@@ -597,4 +608,8 @@ test "Qwen stepped prefill: a cap (the flag's or fcfs's) cuts on the 128 grid in
 
 test {
     _ = @import("cuda_mtp_budget.zig");
+}
+
+test {
+    _ = @import("cuda_neuron_test.zig");
 }
