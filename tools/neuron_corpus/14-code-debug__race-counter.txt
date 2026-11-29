@@ -1,0 +1,1 @@
+Two threads each run a loop doing counter += 1 one million times on a shared int, and the final value is often below two million. Identify the race precisely, say what an atomic read-modify-write buys you here, and explain why switching to a mutex would also fix it but at a cost. Name one input interleaving that loses an update.

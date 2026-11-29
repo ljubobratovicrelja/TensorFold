@@ -1,0 +1,1 @@
+Four people must cross a rope bridge at night with a single torch; the bridge holds at most two people at a time and nobody crosses without the torch. They take 1, 2, 5 and 10 minutes respectively, and a pair moves at the slower person's pace. Find the minimum total time to get everyone across and give the crossing order. Then argue why the obvious greedy strategy is not optimal.

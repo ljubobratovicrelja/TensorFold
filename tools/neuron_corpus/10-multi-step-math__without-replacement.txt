@@ -1,0 +1,1 @@
+An urn holds 5 red and 7 blue balls. You draw 3 balls without replacement. Compute the probability that exactly two are red, first by counting combinations and then by the hypergeometric formula, and confirm the two agree numerically. Also give the probability that the third draw is red given that exactly two of the first three were red.

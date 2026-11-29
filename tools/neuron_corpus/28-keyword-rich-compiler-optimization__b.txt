@@ -1,0 +1,1 @@
+Write two paragraphs on the cost model behind inlining decisions. Use inline expansion, call-site frequency, basic block, profile-guided optimisation, code bloat, instruction cache pressure, devirtualisation, and interprocedural analysis, and explain why a good cost model must be conservative.

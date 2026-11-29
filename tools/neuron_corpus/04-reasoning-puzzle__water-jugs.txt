@@ -1,0 +1,1 @@
+You have an unmarked 3-litre jug and an unmarked 5-litre jug, and an unlimited tap and drain. You must end with exactly 4 litres in the 5-litre jug. Give the shortest sequence of fill, empty and pour moves, counting each move, and show why no shorter sequence works.

@@ -1,0 +1,1 @@
+Someone deposits 12000 euros at a nominal annual rate of 4.5 percent compounded quarterly. The money stays for exactly seven years and is then withdrawn in full. On the interest alone a tax of 19 percent is due at withdrawal, while the principal is untaxed. Compute the final amount received after tax, show each step, and state the effective annual yield before and after tax.

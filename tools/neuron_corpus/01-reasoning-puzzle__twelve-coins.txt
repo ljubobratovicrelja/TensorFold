@@ -1,0 +1,1 @@
+You have 12 visually identical coins. Exactly one is counterfeit and it may be either heavier or lighter than the rest. Using a balance scale with no weights, identify the counterfeit coin and say whether it is heavy or light in at most three weighings. Describe a decision procedure that always works, and explain briefly why three weighings can distinguish every case.

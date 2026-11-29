@@ -1,0 +1,5 @@
+A table users has a nullable column plan. The query
+
+SELECT id FROM users WHERE plan != 'free';
+
+returns fewer rows than the team expects. Explain why, what happened to rows where plan is NULL, and give two different correct rewrites. Then say which index strategy each rewrite needs to stay fast.

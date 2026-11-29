@@ -1,0 +1,1 @@
+A monk starts up a mountain at 7 a.m. and reaches the top at 5 p.m., walking at varying speed with rests. The next day he starts down at 7 a.m. and reaches the bottom at 5 p.m., again at varying speed. Is there necessarily a point on the path he occupies at exactly the same time of day on both days? Prove your answer or give a counterexample.

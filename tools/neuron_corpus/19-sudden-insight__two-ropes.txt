@@ -1,0 +1,1 @@
+You have two ropes, each of which burns for exactly 60 minutes from one end, but at an uneven and unknown rate along its length. You have a lighter and no clock. Measure exactly 45 minutes. State which ends you light and when, and why the uneven burn rate does not matter.

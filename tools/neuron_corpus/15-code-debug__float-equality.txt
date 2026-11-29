@@ -1,0 +1,1 @@
+This assertion fails: assert 0.1 + 0.2 == 0.3. Explain what the actual stored values are, why the sum is not the literal, and when comparing against a tolerance is the right fix versus when it hides a real bug. Include the two-ulp strength of the argument.

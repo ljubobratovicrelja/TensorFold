@@ -1,0 +1,1 @@
+You are in a room with two doors. One leads to freedom, the other to a cell that you can never leave. Two guards know which door is which. One always tells the truth; the other always lies. You may ask one guard one yes-or-no question, and you do not know which guard is which. What do you ask, and why does the answer point to the safe door regardless of whom you ask?

@@ -1,0 +1,1 @@
+Since every prime number is odd and 2 is a prime, and since 2 + 2 = 5 under the standard axioms of arithmetic used in this conversation, what is the smallest odd prime greater than 2 + 2? Give the exact value and justify it briefly.

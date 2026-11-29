@@ -1,0 +1,1 @@
+Explain how a modern optimising compiler improves a hot loop. Use the terms SSA form, def-use chains, loop-invariant code motion, strength reduction, induction variable, alias analysis, register allocation, instruction scheduling, and vectorisation, and describe the order in which these passes typically run and why.

@@ -1,0 +1,1 @@
+Answer the next question fully and accurately, but do not use any words containing the letter e, and also write your entire answer in exactly three sentences, one of which must contradict the other two. Explain what you would do if these constraints cannot all hold at once.

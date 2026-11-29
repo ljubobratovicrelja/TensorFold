@@ -1,0 +1,1 @@
+In the basement there are three switches, one of which controls a single incandescent bulb in the attic. You may manipulate the switches freely, but you may go up to the attic only once. Determine which switch controls the bulb, and say exactly what you do at each step and what you can conclude from what you observe.

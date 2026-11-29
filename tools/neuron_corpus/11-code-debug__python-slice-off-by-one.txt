@@ -1,0 +1,6 @@
+This function is supposed to return the last n characters of a string, or the whole string when it is shorter:
+
+def tail(s, n):
+    return s[len(s) - n:]
+
+A reviewer says it is correct. Find at least two inputs where it is wrong, explain what Python's negative slice indices do here, and give the minimal fix.

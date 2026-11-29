@@ -1,0 +1,1 @@
+You have 30 litres of brine that is 20 percent salt by mass, and a supply of pure water. How much water must you add to bring the solution to 12 percent salt? Then suppose you accidentally add 10 litres too much water: how much salt must you add back to return to 12 percent, assuming the total volume stays what it is after the extra water and the density is unchanged?

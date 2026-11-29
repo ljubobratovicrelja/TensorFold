@@ -1,0 +1,1 @@
+You have 8 identical-looking balls; one is slightly heavier, and you have a balance scale with at most two weighings. Find the heavy ball. Then explain what changes if you do not know whether the odd ball is heavier or lighter, and why two weighings are then not enough for 8.

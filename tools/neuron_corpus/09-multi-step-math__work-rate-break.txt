@@ -1,0 +1,1 @@
+Pipe A fills a tank in 6 hours and pipe B fills it in 9 hours. Both are opened together, but after 2 hours pipe A is shut for a 1-hour maintenance break while B keeps running, and then A is reopened. How long in total does the tank take to fill, and what fraction of the tank was filled during the break?

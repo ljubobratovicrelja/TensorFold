@@ -1,0 +1,1 @@
+Two towns are 420 km apart. A slow train leaves town A heading to B at 60 km/h. At the same moment a fast train leaves B heading to A at 80 km/h. A bird flies at 120 km/h back and forth between the two trains' fronts from the start until they meet. How far does the bird fly, and how many seconds elapse between the trains meeting and the bird's last turn?
