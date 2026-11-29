@@ -322,7 +322,7 @@ pub const Store = struct {
             rows.read.recall(s, prompt, born, starts, spans, s.recall(prompt, born, starts, spans, s.find(prompt, starts, spans)))
         else
             s.find(prompt, starts, spans);
-        @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
+        @import("prompt_cache_divergence.zig").report(s, prompt, starts, spans, e);
         if (e == null) s.counts.misses += 1;
         const from = if (e) |x| x.at else 0;
         const ordinary = if (s.active_rewind_at == 0)
