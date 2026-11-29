@@ -5,6 +5,10 @@ const std = @import("std");
 const cuda = @import("cuda");
 const E = @import("cuda_engine.zig");
 
+/// The compile-time gate: -Dneuron-trace on a build arms capture; a build without it can never capture,
+/// so a serving binary literally cannot run this path regardless of the environment.
+pub const build_enabled = @import("neuron_options").enabled;
+
 /// TENSORFOLD_NEURON_TRACE: 1, on or true captures. Anything else, or nothing, leaves capture off.
 pub const flag = "TENSORFOLD_NEURON_TRACE";
 /// TENSORFOLD_NEURON_PATH: where a session's JSONL lands; its directory must exist.
@@ -19,6 +23,8 @@ pub const default_path = "neuron.jsonl";
 pub const max_slots = 32;
 
 pub fn enabled() bool {
+    // a build without -Dneuron-trace can never capture, whatever the environment says (the gate is compile-time)
+    if (comptime !build_enabled) return false;
     const S = struct {
         var on: ?bool = null;
     };

@@ -1,5 +1,15 @@
 //! The CUDA half of the root build: kernel fatbins with their Python extensions' nvcc flags, the runtime, the CLI.
 const std = @import("std");
+/// The qwen36 neuron-capture gate (docs/research/qwen36-neurons-harness.md): read once per configure, cached,
+/// because family() runs several times a build and b.option refuses a second declaration of the same name.
+pub const NeuronGate = struct {
+    var value: ?bool = null;
+    pub fn get(b: *std.Build) bool {
+        if (value) |v| return v;
+        value = b.option(bool, "neuron-trace", "Compile-time gate for the qwen36 neuron-activation capture; off by default (a serving build cannot capture)") orelse false;
+        return value.?;
+    }
+};
 const exlr8_build = @import("exlr8.zig");
 const catalog = @import("cuda_kernels.zig");
 pub const Kernel = catalog.Kernel;
@@ -38,6 +48,11 @@ pub fn family(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     qwen35.addImport("cuda", cuda);
     qwen35.addImport("core", core);
     qwen35.addImport("lanes", lanes);
+    // the qwen36 neuron-capture gate (docs/research/qwen36-neurons-harness.md): -Dneuron-trace arms a build;
+    // a serving build without it can never capture. Declared once, read by every family() call.
+    const neuron_options = b.addOptions();
+    neuron_options.addOption(bool, "enabled", NeuronGate.get(b));
+    qwen35.addOptions("neuron_options", neuron_options);
     // the joint schema head on CUDA (Clef): the runtime's kernels and products over core's head layout
     const joint = b.createModule(.{ .root_source_file = b.path("zig/src/cuda/joint_schema/joint_schema.zig"), .target = target, .optimize = optimize, .link_libc = true });
     joint.addImport("cuda", cuda);
