@@ -280,3 +280,17 @@ test "the probe releases its stream once whether its prompt pass, its wait or it
         try std.testing.expectEqual(@as(usize, 1), target.releases);
     }
 }
+
+test "the longest state is the served window, so the disk permit prices one whole state rather than the 1 GiB floor" {
+    var f: Fixture = undefined;
+    f.init(false);
+    // without the declaration a family keeps the 1 GiB staging floor (native/cuda_disk.zig passes longest = 0)
+    const per_pos: u64 = 10_752; // a Qwen3.5 CUDA state's bytes a position, near enough to price a cold save
+    for ([_]u32{ 262_144, 1_048_576 }) |window| {
+        f.e.window_rows = window;
+        try std.testing.expectEqual(window, disk.longest(&f.t));
+        const cold = window * per_pos;
+        try std.testing.expect(cold > (1 << 30)); // past the floor, the state is written whole
+        try std.testing.expectEqual(cold, rows.permit(1 << 30, cold, 12 << 30)); // and inside the RAM cache
+    }
+}
