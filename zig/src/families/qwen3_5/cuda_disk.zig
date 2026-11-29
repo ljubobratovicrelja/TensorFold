@@ -151,7 +151,7 @@ pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Targe
 /// The longest state kept (--context): the disk permit takes one whole state at it.
 pub fn longest(ptr: *anyopaque) u32 {
     const t: *Target = @ptrCast(@alignCast(ptr));
-    return @intCast(@min(t.e.window_rows, std.math.maxInt(u32)));
+    return @intCast(@min(t.window, std.math.maxInt(u32)));
 }
 
 /// What else the states depend on: the cache format, target taps, int8 projections and rotary inputs.
