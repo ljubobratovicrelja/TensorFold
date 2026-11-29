@@ -1,6 +1,7 @@
 //! `zig build -Dgpu=<gpu>`: one stripped server for one hardware GPU, every model family, nothing else.
 const std = @import("std");
 const catalog = @import("cuda_kernels.zig");
+const cuda_build = @import("cuda.zig");
 const caps = @import("../src/hip/caps.zig");
 const gpu_builds = @import("../src/cuda/gpu_builds.zig");
 
@@ -34,6 +35,8 @@ const Options = struct {
     version: ?[]const u8,
     nvcc: ?[]const u8,
     prebuilt: ?[]const u8,
+    /// the qwen36 neuron-capture gate, read in family() via cuda.NeuronGate; declared here too so -Dgpu parses it
+    neuron_trace: bool,
     /// the first option given that the product does not read (a development build option, or none at all)
     other: ?[]const u8,
 
@@ -48,6 +51,7 @@ const Options = struct {
             .version = b.option([]const u8, "version", "Release version, exactly MAJOR.MINOR.PATCH"),
             .nvcc = b.option([]const u8, "nvcc", "nvcc (or a wrapper) that builds the kernel images"),
             .prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files, each checked for its one SASS profile"),
+            .neuron_trace = cuda_build.NeuronGate.get(b),
             .other = null,
         };
         o.other = undeclared(b); // last: it declares only what the lines above did not
@@ -126,7 +130,6 @@ pub fn build(b: *std.Build, name: []const u8) void {
 
 /// The development `native` server for one SM, with every image built for it (nvcc) or checked (prebuilt).
 fn cudaServer(b: *std.Build, o: Options, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
-    const cuda_build = @import("cuda.zig");
     const version: ?std.Build.LazyPath = if (o.nvcc) |tool| blk: {
         const run = b.addSystemCommand(&.{ tool, "--version" });
         run.has_side_effects = true;

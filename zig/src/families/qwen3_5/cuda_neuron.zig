@@ -340,20 +340,23 @@ pub const Sink = struct {
         const spool = try cap.spoolOf(cache);
         var acc: [E.most_window]Accepted = undefined;
         const rows = try accepted(w, path, &acc);
-        const st = try s.stateOf(w.stream);
-        for (rows) |r| {
-            const token: u32 = r.token;
-            const phase = st.step(token, s.guards);
-            if (st.next) |at| {
-                if (r.position != at) s.gaps += 1; // a keep went missing: the join is no longer exact
-            }
-            st.next = r.position + 1;
-            if (!spool.any()) s.misses += 1; // the forward that made this position wrote no layer
-            const tok = if (s.tokenizer) |*t| t else return error.NeuronNoTokenizer;
-            const piece = (try tok.tokenBytes(s.gpa, token)) orelse "";
-            defer s.gpa.free(piece);
-            try s.record(r, phase, piece, spool);
+        for (rows) |r| try s.emitOne(w.stream, r, spool);
+    }
+
+    /// One accepted token emitted: the phase advanced, the position's continuity checked and the line written.
+    pub fn emitOne(s: *Sink, stream: anytype, r: Accepted, spool: *const Spool) !void {
+        const token: u32 = r.token;
+        const st = try s.stateOf(stream);
+        const phase = st.step(token, s.guards);
+        if (st.next) |at| {
+            if (r.position != at) s.gaps += 1; // a keep went missing: the join is no longer exact
         }
+        st.next = r.position + 1;
+        if (!spool.any()) s.misses += 1; // the forward that made this position wrote no layer
+        const tok = if (s.tokenizer) |*t| t else return error.NeuronNoTokenizer;
+        const piece = (try tok.tokenBytes(s.gpa, token)) orelse "";
+        defer s.gpa.free(piece);
+        try s.record(r, phase, piece, spool);
     }
 
     /// One record appended: this token's piece joined to any tail the last one left incomplete, and the
@@ -484,9 +487,11 @@ pub const Capture = struct {
     /// The layer's routed scratch leaves the device now: picks, weights and per-pair activations are reused
     /// by the next layer, so the fingerprint is taken before this pass returns.
     pub fn rowsDone(c: *Capture, e: *E.Engine, picks: u64, wts: u64, act: u64, total: usize) !void {
-        if (c.prompt or total == 0) return;
-        if (total != c.rows) return error.NeuronRowMismatch; // staged rows are this pass's, or the join is wrong
-        const pairs = total * c.slots;
+        if (c.prompt or c.rows == 0) return;
+        // the router runs a tree's rows at its power-of-two bucket (3 -> 4), the extra rows padding at token 0;
+        // only the staged real rows are fingerprints, the padding is neither a token nor the one emitted
+        if (total < c.rows) return error.NeuronRowMismatch; // routed fewer than staged: the join cannot be exact
+        const pairs = c.rows * c.slots;
         const pb = pairs * 4;
         const wb = pairs * 4;
         const ab = pairs * c.width * 2;
@@ -502,7 +507,7 @@ pub const Capture = struct {
         var np: [max_slots]u16 = undefined;
         var nw: [max_slots]f32 = undefined;
         var nn: [max_slots]f32 = undefined;
-        for (0..total) |r| {
+        for (0..c.rows) |r| {
             const which = c.which[r];
             const sp = c.live[which] orelse return error.NeuronNoSpool;
             for (0..c.slots) |s| {

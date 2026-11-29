@@ -530,6 +530,17 @@ pub const Lanes = struct {
                     const mask = if (w.masks.len > 0) w.masks[r * draws.mask_words ..][0..draws.mask_words] else &.{};
                     t.* = if (masked) try draws.draw(self.gpa, self.e.rowLogits(row + r), w.stream.sampling, p, mask) else self.e.tokens[row + r];
                 }
+                // stage 1 telemetry: a single-row window's token is always accepted (only the pending token, nothing
+                // to reject), and its keep never runs (familyRound keeps only a real prefix or tree) — so the row is
+                // emitted here, where the sampler just picked it. A drafted multi-row window's accepted rows still
+                // come from keepFn, which sees the strict prefix; emitting here would also name rejected speculative
+                // rows, so this path is single-row only.
+                if (self.neuron) |sink| if (w.rows() == 1) {
+                    const cap = self.e.neuron orelse return error.NeuronCaptureOff;
+                    const cache = try self.cacheOf(w.stream);
+                    const spool = try cap.spoolOf(cache);
+                    sink.emitOne(w.stream, .{ .row = 0, .position = w.positions[0], .token = o.sampled[0] }, spool) catch |err| std.log.warn("neuron trace: {s}: {s}", .{ @errorName(err), sink.path });
+                };
                 @memcpy(o.drafts, w.tokens);
                 row += w.rows();
             }
