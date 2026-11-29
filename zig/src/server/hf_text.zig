@@ -434,7 +434,14 @@ pub const HfText = struct {
         var context: std.json.ObjectMap = .empty;
         try context.put(a, "enable_thinking", .{ .bool = options.enable_thinking });
         if (options.reasoning_effort) |e| try context.put(a, "reasoning_effort", .{ .string = e });
-        if (t.clear_thinking) |clear| try context.put(a, "clear_thinking", .{ .bool = options.clear_thinking orelse clear });
+        // A template that keeps a turn's thinking in history spells it `preserve_thinking` (Qwen3.5+), and one that
+        // drops it spells it `clear_thinking`: set both, from the same decision, so either template reads the same
+        // answer. Preserved by default: a stripped history re-renders every earlier assistant turn whenever the
+        // conversation moves on, which breaks the prompt-cache prefix at every turn boundary (a 20-36k re-prefill
+        // per turn on a long thread). A request's clear_thinking=true still drops it.
+        const clear = options.clear_thinking orelse t.clear_thinking orelse false;
+        try context.put(a, "clear_thinking", .{ .bool = clear });
+        try context.put(a, "preserve_thinking", .{ .bool = !clear });
         var diag: template.Diag = .{};
         const tools: std.json.Value = if (options.tools) |tl| try toStd(a, tl) else .null;
         const out = template.renderProvenanceGlobals(a, compiled, try toStd(a, messages), tools, .{ .object = context }, .{ .object = globals }, options.add_generation_prompt, &diag) catch |e| {
