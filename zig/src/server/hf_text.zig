@@ -440,7 +440,7 @@ pub const HfText = struct {
         // conversation moves on, which breaks the prompt-cache prefix at every turn boundary (a 20-36k re-prefill
         // per turn on a long thread). A request's clear_thinking=true still drops it.
         const clear = options.clear_thinking orelse t.clear_thinking orelse false;
-        try context.put(a, "clear_thinking", .{ .bool = clear });
+        if (t.clear_thinking) |declared| try context.put(a, "clear_thinking", .{ .bool = options.clear_thinking orelse declared });
         try context.put(a, "preserve_thinking", .{ .bool = !clear });
         var diag: template.Diag = .{};
         const tools: std.json.Value = if (options.tools) |tl| try toStd(a, tl) else .null;
