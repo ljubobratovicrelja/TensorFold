@@ -198,6 +198,46 @@ server (`qwen3.6-35b-a3b`, `qwen-3.6-35b`). A Hermes provider is a single base_u
 fell back to OpenRouter) — so two ports could never share one group; serving both from 8005 is what
 makes one group possible.
 
+## lm_head precision: measured, and the bf16 head adopted (2026-11-29)
+
+The shipped NVFP4 `lm_head` is the weakest stored component. Measured against Qwen's own bf16 head
+(identical in the bf16 repo and inside the FP8 repo's `outside.safetensors`, which Qwen ships
+*unquantised*), sampling 131,072 of 248,320 vocab rows and 512 embedding-row probes:
+
+| head | rel-L2 | rowwise cosine | top-1 agreement | top-16 recall |
+|---|---:|---:|---:|---:|
+| NVFP4 (as shipped) | 9.45 % | 0.99554 | 0.795 | 0.848 |
+| fp8 from bf16 | 2.64 % | 0.99965 | 0.924 | 0.955 |
+| bf16 (truth) | 0 | 1.0 | 1.000 | 1.000 |
+
+Decode is validated by the 9.45 % figure matching the Flash Next head measurement exactly; the wrong
+nibble order reads 141 %. Re-quantising the 4-bit head to fp8 would *not* recover this — the error is
+already in the codes; the fp8 head has to come from the bf16 source.
+
+Two serve-able variants were built and tested, both symlinking everything but the head:
+
+- `qwen36-35b-nvfp4-head-fp8` — 24.40 GiB, median **97.4 tok/s** on the 512-token bench (vs 113 for
+  the NVFP4 head); the extra 0.25 GB read per token is what costs ~14 %.
+- `qwen36-35b-nvfp4-head-bf16` — 24.87 GiB, **deployed** in `dgx-qwen36.service`, since a bf16 head is
+  Qwen's own configuration and removes head error entirely.
+
+RULER 131k (`niah_single_1`, `niah_multivalue`, `qa_1`, 2 samples each, thinking budget 512,
+`max_tokens` 1024) passed 6/6 on the NVFP4 head; probe design and further arms were cut short by
+direction, so the head swap rests on the fidelity table above, not on a benchmark delta.
+
+Engine facts learned while doing it:
+
+- The recipe the loader reads lives in **config.json's `quantization_config.quantized_layers`**, not
+  only in `hf_quant_config.json`; editing one alone silently keeps the old format.
+- `lm_head` goes through the *generic* `e.proj(e.head, …)`, so `{"quant_algo": "FP8"}` plus
+  `weight` (F8_E4M3) and a 4-byte f32 `weight_scale` is enough — no engine change.
+- A **shared expert cannot be raised independently**: `moeKinds()` requires all 256 routed experts and
+  the shared one to carry one NVFP4 recipe, and `cuda_modelopt_experts.routed()` packs them into a
+  single fused FP4 table with the shared expert as row 256. Splitting it means changing the hot path.
+- `thinking_budget` equal to `max_tokens` returns an **empty reply** once reasoning hits the cap —
+  the cap costs one token over budget, so the answer never gets a slot. Keep `max_tokens` above the
+  budget.
+
 ## Rollback
 
 `dgx-flashnext` is stopped by Relja's hand. Phase 1 touches no service unit and no default flag;
