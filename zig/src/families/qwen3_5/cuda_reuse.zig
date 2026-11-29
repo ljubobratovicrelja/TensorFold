@@ -47,6 +47,7 @@ pub const Target = struct {
     seen: *std.AutoHashMapUnmanaged(*lanes.Stream, []Seen),
     ctx: ?*const cuda.Context = null, // --learn-conversations: made current where the disk tier allocates copies
     device: bool = false, // an integrated GPU: saves go to device memory, unless the disk tier reads them (ctx)
+    window: usize = 0, // the served --context: the disk permit prices one whole state at it
 };
 
 /// One piece of a stream's state: its offset in the state or key/value buffer, its length.
