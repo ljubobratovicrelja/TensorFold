@@ -17,14 +17,12 @@ pub const Plan = struct {
     /// Resume points: every assistant message's start, and the second message's.
     fn points(p: Plan, a: Allocator, ids: []const u32) ![]u32 {
         var found: std.ArrayList(u32) = .empty;
-        var seen: usize = 0;
         if (p.openers.len > 0) for (ids, 0..) |t, i| {
             if (std.mem.indexOfScalar(u32, p.openers, t) == null) continue;
-            seen += 1;
-            if (seen == 2) {
-                try found.append(a, @intCast(i));
-                break;
-            }
+            // Every message opener, not just the second: a state kept at the history boundary of one request
+            // stands at the next request's last user opener, and `usable` reads only chunk starts. With one
+            // point recorded the newest state was unusable and the pass fell back to the first assistant turn.
+            try found.append(a, @intCast(i));
         };
         const k = p.assistant.len;
         if (k > 0 and ids.len >= k) for (0..ids.len - k + 1) |i| {
