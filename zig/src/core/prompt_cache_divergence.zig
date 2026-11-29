@@ -59,6 +59,19 @@ pub fn find(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span, 
 /// The longest common prefix any kept state shares with the request, and whose it is (a total miss).
 const Best = struct { at: usize, of: u32, kept: ?u32, request: ?u32 };
 
+/// Why `find` skipped this kept state for this request, in its own order; null when it qualifies.
+fn rejectReason(s: *const pc.Store, e: *const pc.Entry, prompt: []const u32, starts: []const u32, spans: []const modes.Span) ?[]const u8 {
+    if (e.expired) return "expired";
+    if (e.tokens.len > prompt.len) return "state is longer than the prompt";
+    if (e.at >= prompt.len) return "state covers the whole prompt";
+    if (!s.usable(e.at, starts)) return "not a chunk start of this request (planned marks)";
+    const n = e.tokens.len;
+    if (prompt[n - 1] != e.tokens[n - 1] or !std.mem.eql(u32, prompt[0..n], e.tokens)) return "bytes differ";
+    if (!modes.equal(e.decode_spans, spans, e.at)) return "canonical spans differ";
+    if (!@import("cache_images.zig").matches(s, e)) return "images differ";
+    return null;
+}
+
 fn bestCommon(s: *const pc.Store, prompt: []const u32) ?Best {
     var best: ?Best = null;
     for (s.by_position.items) |e| {
@@ -74,7 +87,7 @@ fn bestCommon(s: *const pc.Store, prompt: []const u32) ?Best {
     return best;
 }
 
-pub fn report(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span, from: ?*const pc.Entry) void {
+pub fn report(s: *const pc.Store, prompt: []const u32, starts: []const u32, spans: []const modes.Span, from: ?*const pc.Entry) void {
     const testing = @import("builtin").is_test;
     if (!testing and !traceEnabled() and !std.log.logEnabled(.debug, .default)) return;
     const resumed = from orelse {
@@ -88,6 +101,7 @@ pub fn report(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span
             "prompt cache trace: {d} tokens, no kept state resumed; longest common prefix {d} with the state at {d} (kept {?d} vs request {?d})",
             .{ prompt.len, b.at, b.of, b.kept, b.request },
         );
+        logRejects(s, prompt, starts, spans, 0);
         return;
     };
     const d = find(s, prompt, spans, resumed) orelse {
@@ -95,6 +109,7 @@ pub fn report(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span
         logPositions(s);
         std.log.info(
             "prompt cache trace: {d} tokens, resumed at {d}; no longer kept state disagrees", .{ prompt.len, resumed.at });
+        logRejects(s, prompt, starts, spans, resumed.at);
         return;
     };
     const fmt = "prompt cache: saved reply diverges at {d}: kept token {d}, request token {d}; resuming at {d}";
@@ -103,4 +118,14 @@ pub fn report(s: *const pc.Store, prompt: []const u32, spans: []const modes.Span
     std.log.info("prompt cache trace: {d} tokens, resumed at {d};", .{ prompt.len, resumed.at });
     logPositions(s);
     std.log.info(fmt, args);
+    logRejects(s, prompt, starts, spans, resumed.at);
+}
+
+/// Every kept state longer than the resumed one, with the reason `find` skipped it (trace only).
+fn logRejects(s: *const pc.Store, prompt: []const u32, starts: []const u32, spans: []const modes.Span, resumed_at: u32) void {
+    for (s.by_position.items) |e| {
+        if (e.at <= resumed_at) break;
+        const why = rejectReason(s, e, prompt, starts, spans) orelse "QUALIFIES (lookup bug: a longer state matches)";
+        std.log.info("prompt cache trace: skipped state at {d} ({d} tokens): {s}", .{ e.at, e.tokens.len, why });
+    }
 }
