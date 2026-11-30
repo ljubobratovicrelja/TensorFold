@@ -1,5 +1,8 @@
 __pycache__/
 *.py[cod]
+# Neuron telemetry capture: ~12 MB, regenerable from a session; keep a local copy
+# but never version it (same policy as the quantized drafter blobs above).
+tools/neuron_ui/dataset.json
 *.egg-info/
 build/
 !zig/build/

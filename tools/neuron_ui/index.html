@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neuron Activation Explorer · TensorFold</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◈</span>
+    <div class="brandtext">
+      <h1>Neuron Activation Explorer</h1>
+      <p id="subtitle">qwen3.6 MoE · per-token router telemetry</p>
+    </div>
+  </div>
+
+  <div class="controls">
+    <label class="field">Run
+      <select id="runSelect" aria-label="Run selector"></select>
+    </label>
+
+    <div id="phaseLegend" class="legend" aria-label="Phase legend"></div>
+
+    <button id="loadBtn" class="ghost" type="button" title="Open a dataset.json from disk">Load dataset…</button>
+    <input type="file" id="fileInput" accept=".json,application/json" hidden>
+  </div>
+</header>
+
+<main>
+  <section class="pane left" aria-label="Activation visualization">
+    <div id="selectionHeader" class="selhead"></div>
+    <div class="viewbar">
+      <div id="viewTabs" class="tabs" role="tablist" aria-label="Visualization views"></div>
+      <div class="vizopts">
+        <label class="field">color
+          <select id="colorBy" aria-label="Heatmap colour channel">
+            <option value="weight">router weight</option>
+            <option value="act">activation norm</option>
+            <option value="expert">expert id</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div id="vizHost" class="vizhost"></div>
+    <div id="vizHint" class="hint"></div>
+  </section>
+
+  <section class="pane right" aria-label="Emitted text">
+    <div class="toolbar">
+      <div class="tabs" role="tablist" aria-label="Right pane mode">
+        <button type="button" class="tab active" data-tab="text" role="tab" aria-selected="true">Text</button>
+        <button type="button" class="tab" data-tab="words" role="tab" aria-selected="false">Words</button>
+      </div>
+      <div class="tooltools">
+        <label class="chk" title="Show token boundaries as chips instead of continuous prose">
+          <input type="checkbox" id="proseToggle"> prose
+        </label>
+      </div>
+    </div>
+
+    <div id="textPanel" class="panelbody">
+      <div id="tokenStream" class="stream" aria-live="polite"></div>
+      <div id="textFoot" class="hint"></div>
+    </div>
+
+    <div id="wordsPanel" class="panelbody" hidden>
+      <div class="wordbar">
+        <input id="wordQuery" type="search" placeholder="filter words…" aria-label="Filter words">
+        <select id="grouperSelect" aria-label="Word grouping key"></select>
+        <label class="chk" title="Hide tokens that are pure whitespace">
+          <input type="checkbox" id="hideWs" checked> no whitespace
+        </label>
+      </div>
+      <div id="wordList" class="wordlist"></div>
+      <div id="wordFoot" class="hint"></div>
+    </div>
+  </section>
+</main>
+
+<div id="errorScreen" class="overlay" hidden>
+  <div class="card">
+    <h2>Dataset not loaded</h2>
+    <p id="errorMsg"></p>
+    <ul id="errorHints" class="hints"></ul>
+    <div class="cardactions">
+      <button id="pickBtn" type="button" class="primary">Choose dataset.json…</button>
+      <button id="retryBtn" type="button" class="ghost">Retry fetch</button>
+    </div>
+  </div>
+</div>
+
+<div id="tooltip" class="tooltip" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
