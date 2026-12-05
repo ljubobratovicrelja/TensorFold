@@ -204,7 +204,14 @@ fn plainRope(o: std.json.ObjectMap) !std.json.ObjectMap {
     for ([_][]const u8{ "rope_type", "type" }) |key| if (rope.object.get(key)) |v| {
         if (v != .string or !std.mem.eql(u8, v.string, "default")) return error.UnsupportedDraftConfig;
     };
-    if (o.get("rope_scaling")) |v| if (v != .null) return error.UnsupportedDraftConfig;
+    if (o.get("rope_scaling")) |v| switch (v) {
+        .null => {},
+        .object => |rs| {
+            const rt = rs.get("rope_type") orelse rs.get("type") orelse return error.UnsupportedDraftConfig;
+            if (rt != .string or !std.mem.eql(u8, rt.string, "default")) return error.UnsupportedDraftConfig;
+        },
+        else => return error.UnsupportedDraftConfig,
+    };
     return rope.object;
 }
 
