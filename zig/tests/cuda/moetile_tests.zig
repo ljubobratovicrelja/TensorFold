@@ -150,7 +150,7 @@ pub fn bench(gpu: check.Gpu) !void {
 test "Shared down registrations cover four exact geometries and replacement hooks" {
     const records = @import("core").contract.registry.all_cuda;
     const names = cuda.qmmf_shared.symbols;
-    const shared = [_]u32{ 24576, 40960, 49152, 65536 };
+    const shared = [_]u32{ cuda.qmmf.sharedDownHalfBytes(), 40960, 49152, 65536 };
     for (names, shared) |name, smem| {
         const record = for (records) |record| {
             if (std.mem.eql(u8, name, record.launch.symbol)) break record;

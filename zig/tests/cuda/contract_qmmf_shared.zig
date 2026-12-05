@@ -93,7 +93,7 @@ pub const Product = struct {
         try cuda.launch.launch(self.lane.shared_down[self.index], .{
             .grid = .{ .x = @intCast(((s.rows + bm - 1) / bm) * ((s.n + bn - 1) / bn)) },
             .block = .{ .x = 128 },
-            .shared = if (self.index == 0) q.halfShared(.bf16) else q.sharedBytes(.bf16, @intCast(bm)),
+            .shared = if (self.index == 0) q.sharedDownHalfBytes() else q.sharedBytes(.bf16, @intCast(bm)),
         }, self.rig.s, &args);
         const bytes = try self.rig.bytes(self.slots, self.count() * 11 * 4);
         for (0..s.rows) |row| for (bytes[row * 11 * s.n * 4 ..][0 .. 10 * s.n * 4]) |v| if (v != 0) return error.SharedDownTouchedRoutedSlot;
