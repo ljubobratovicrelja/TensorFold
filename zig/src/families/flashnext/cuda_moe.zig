@@ -1,18 +1,20 @@
-//! Layer 0's experts on one mixed row: router, top 10 plus the shared expert, then each slot's gate, up and down.
+//! Layer 0's experts on one mixed row: the router's picks plus the shared expert, then each slot's gate, up and down.
 
 const std = @import("std");
 const cuda = @import("cuda");
 const embed = @import("cuda_embed.zig");
 const hc = @import("cuda_hc.zig");
+const wt = @import("cuda_prompt_wt.zig");
 
-const count: usize = 512;
-const top_k: usize = 10;
-const slots: usize = top_k + 1;
-const dims: usize = 2560;
-const width: usize = 640;
+const count = wt.experts_n;
+/// The router's picks a row; the shared expert takes the slot after them (wt.slots), as the pass lays them.
+const top_k = wt.slots - 1;
+const slots = wt.slots;
+const dims = wt.dims;
+const width = wt.moe_w;
 const routed_rows: usize = count + 1;
-const tile: usize = 16;
-const block_bytes: usize = 160 * 4;
+const tile = wt.tile;
+const block_bytes = wt.block_bytes;
 
 const pack_symbol: [:0]const u8 = "_ZN15tf_experts_pack11pack_kernelILi1EEEvPKjPKtS4_Pjiiiiii";
 const plan_symbol: [:0]const u8 = "_ZN10tf_experts11plan_kernelEPKiiiiPiS2_S2_";
@@ -221,7 +223,7 @@ fn maxUlp(got: []const f32, want: []const f32) struct { off: usize, ulp: u32 } {
     return .{ .off = off, .ulp = ulp };
 }
 
-/// The 512 routed experts and the shared expert, on the mixed row already at `mixed`.
+/// The routed experts and the shared expert, on the mixed row already at `mixed`.
 pub fn experts(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, mapped: *const embed.Mapped, tri: Tri, mixed: u64) !u32 {
     if (!cuda.kernels.available) return error.BuiltWithoutKernels;
     const prefix = "language_model.model.layers.0.mlp.";

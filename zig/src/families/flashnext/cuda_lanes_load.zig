@@ -5,6 +5,9 @@ const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
 const ranks = @import("cuda_rank_engine.zig");
 const config = @import("cuda_config.zig");
+/// The parsed `config.json`, whose geometry `cuda_heads.admit` holds against the comptime constant set.
+const family = @import("config.zig");
+const heads = @import("cuda_heads.zig");
 const Glue = @import("cuda_glue.zig").Glue;
 const images = @import("cuda_images.zig");
 pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) !F.Loaded {
@@ -23,6 +26,14 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
     const mode = try config.mode(gpa, io, dir);
+    // the checkpoint's geometry against the comptime constant set: another shape declines here, naming the field,
+    // before a stream or a buffer exists (cuda_config's table is built from the same constants, so it never
+    // disagrees with them)
+    {
+        var cfg = try family.Config.read(gpa, io, dir);
+        defer cfg.deinit();
+        try heads.admit(&cfg);
+    }
     if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
     // the decode graph captures each layer's collectives; the dense split adds its own until a later stage qualifies it

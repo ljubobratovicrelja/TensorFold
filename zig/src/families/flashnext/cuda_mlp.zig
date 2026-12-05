@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const embed = @import("cuda_embed.zig");
 const hc = @import("cuda_hc.zig");
+const wt = @import("cuda_prompt_wt.zig");
 
 const branch_sk: usize = 8;
 
@@ -77,7 +78,7 @@ pub fn connect(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver,
     const n = down_w.dim(0) + inj_w.dim(0);
     const k8 = down_w.dim(1);
     const kg = k8 / 4;
-    if (n != 324 or k8 != 1280 or gamma.dim(0) != streams * dims) return error.UnexpectedTensor;
+    if (n != wt.low + streams or k8 != dims * streams / 8 or gamma.dim(0) != streams * dims) return error.UnexpectedTensor;
     const stacked_w = try gpa.alloc(u8, down_w.bytes.len + inj_w.bytes.len);
     defer gpa.free(stacked_w);
     @memcpy(stacked_w[0..down_w.bytes.len], down_w.bytes);
@@ -145,7 +146,7 @@ pub fn connect(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver,
     var part4: [4]u8 = undefined;
     try down_part.download(0, &part4);
     const gpu_part: f32 = @bitCast(std.mem.readInt(u32, &part4, .little));
-    const gpu_norm = try gpa.alloc(u16, 320);
+    const gpu_norm = try gpa.alloc(u16, wt.low);
     defer gpa.free(gpu_norm);
     for (gpu_norm, 0..) |*o, i| o.* = std.mem.readInt(u16, got_norm[2 * i ..][0..2], .little);
     const host_part = try hc.firstPartial(gpu_norm, stacked_w[0 .. k8 * 4], stacked_s[0 .. kg * 2], stacked_b[0 .. kg * 2], 10);
@@ -153,7 +154,7 @@ pub fn connect(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver,
     std.debug.print("mlp hcdown normed off {d} max_steps {d} at {d} col0 gpu {d} host {d} ulp {d}\n", .{ norm_off, norm_steps, norm_at, gpu_part, host_part, col_ulp });
     if (norm_steps > 1 or col_ulp > 8) return 1;
 
-    const low: usize = 320;
+    const low = wt.low;
     var act_b = try cuda.DeviceBuffer.alloc(driver, low * 2);
     defer act_b.free();
     var xs_b = try cuda.DeviceBuffer.alloc(driver, (low / 32) * 4);

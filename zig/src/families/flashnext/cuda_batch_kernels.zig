@@ -76,6 +76,8 @@ pub const Kernels = struct {
     nvfp4: cuda.experts.Nvfp4Experts,
     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
     fp8: cuda.experts.Fp8Experts,
+    /// The MTP head's bf16 (no quantize) expert route, only when TF_FLASHNEXT_MTP_EXPERTS=bf16 asked for it.
+    bf16: ?cuda.experts.Bf16Experts = null,
     expert_tile: ?cuda.experts_tile.Tile = null,
     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
     gdn: Gdn,
@@ -133,6 +135,11 @@ pub const Kernels = struct {
         errdefer k.nvfp4.unload();
         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
         errdefer k.fp8.unload();
+        // the head's bf16 experts load only for the route that reads them: the affine-4 default never does
+        if (@import("cuda_stacked_experts.zig").Route.current() == .bf16) {
+            k.bf16 = try cuda.experts.Bf16Experts.load(d, @intCast(sms));
+        }
+        errdefer if (k.bf16) |*b| b.unload();
         if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
         errdefer if (k.expert_tile) |*tile| tile.unload();
         k.sum = try k.batch.function("fn_sum_slices");
