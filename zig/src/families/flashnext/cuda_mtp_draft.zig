@@ -348,20 +348,20 @@ test "a draft at 65,536 tokens and 1,536-row chunks: the head's cache whole, sav
     const cap = 65536;
     const rows = 1536;
     const draft_n = 32768;
-    // the head's cache: two KV heads of 256, 128 indexer keys a position, a pooled row a block of 4
-    const head: usize = cap * (2 * 2 * 256 * 2 + 128 * 2) + cap / 4 * 128 * 2;
+    // the head's cache: a KV row a position, 128 indexer keys a position, a pooled row a block of 4
+    const head: usize = cap * (2 * Heads.full.kvRow() + wt.index_dim * 2) + (cap + wt.index_ratio - 1) / wt.index_ratio * wt.index_dim * 2;
     // streams rows, the head's output row, a window's scores, the draft head's, best values
-    const buffers: usize = rows * 4 * 2560 * 2 + 4 * 2560 * 2 + 32 * 248320 * 2 + draft_n * 2 + best_bytes;
-    // saved: 36 conv windows, 36 layers' 32 projection rows, the n-gram tail and 32 n-gram rows; 36 spare states
-    const tail: usize = 9 * 4 * 2560 * 2 + 32 * 4 * 2560 * 2;
-    const full: usize = 36 * 3 * 10240 * 2 + 36 * 32 * 16480 * 2 + tail + 36 * 48 * 128 * 128 * 4;
-    const half: usize = 36 * 3 * 5120 * 2 + 36 * 32 * 8240 * 2 + tail + 36 * 24 * 128 * 128 * 4;
+    const buffers: usize = rows * wide * 2 + wide * 2 + max_rows * vocab * 2 + draft_n * 2 + best_bytes;
+    // saved: the layers' conv windows, their max_rows projection rows, the n-gram tail and its window rows
+    const tail: usize = ple_tail_n * wide * 2 + max_rows * wide * 2;
+    const full: usize = linear_n * sizes.convBytes(.full) + linear_n * max_rows * Heads.full.projWidth() * 2 + tail + linear_n * sizes.stateBytes(.full);
+    const half: usize = linear_n * sizes.convBytes(.half) + linear_n * max_rows * Heads.half.projWidth() * 2 + tail + linear_n * sizes.stateBytes(.half);
     try std.testing.expectEqual(head + buffers + full, Draft.bytes(cap, draft_n, rows, .full, false));
     try std.testing.expectEqual(head + buffers + half, Draft.bytes(cap, draft_n, rows, .half, false));
-    try std.testing.expectEqual(@as(usize, 356_905_472), Draft.bytes(cap, draft_n, rows, .full, false));
-    try std.testing.expectEqual(@as(usize, 280_191_488), Draft.bytes(cap, draft_n, rows, .half, false));
+    try std.testing.expectEqual(@as(usize, 285_118_976), Draft.bytes(cap, draft_n, rows, .full, false));
+    try std.testing.expectEqual(@as(usize, 241_066_496), Draft.bytes(cap, draft_n, rows, .half, false));
     // with the stream's own caches at half the heads
-    try std.testing.expectEqual(@as(usize, 1_395_069_440), sizes.seqBytes(cap, .half) + Draft.bytes(cap, draft_n, rows, .half, false));
+    try std.testing.expectEqual(@as(usize, 1_154_212_352), sizes.seqBytes(cap, .half) + Draft.bytes(cap, draft_n, rows, .half, false));
 }
 
 test "blank TF_FLASHNEXT_KEEP_LATE: unset, empty or whitespace-only text asks for nothing, 1 and 0 keep their meaning" {
@@ -391,13 +391,13 @@ test "blank TF_FLASHNEXT_KEEP_LATE: unset, empty or whitespace-only text asks fo
 test "the saved pieces follow one another at the model's heads, and the spares hold its states" {
     for ([_]Heads{ .full, .half }) |h| {
         const l = Draft.Layout.of(h);
-        try std.testing.expectEqual(@as(usize, 36 * 3 * h.convDim() * 2), l.proj_at);
-        try std.testing.expectEqual(l.proj_at + 36 * 32 * h.projWidth() * 2, l.tail_at);
-        try std.testing.expectEqual(l.tail_at + 9 * 4 * 2560 * 2, l.nrow_at);
-        try std.testing.expectEqual(l.nrow_at + 32 * 4 * 2560 * 2, l.saved);
+        try std.testing.expectEqual(@as(usize, linear_n * sizes.convBytes(h)), l.proj_at);
+        try std.testing.expectEqual(l.proj_at + linear_n * max_rows * h.projWidth() * 2, l.tail_at);
+        try std.testing.expectEqual(l.tail_at + ple_tail_n * wide * 2, l.nrow_at);
+        try std.testing.expectEqual(l.nrow_at + max_rows * wide * 2, l.saved);
         try std.testing.expectEqual(sizes.stateBytes(h), l.state);
         try std.testing.expect(l.heads.eql(h));
     }
-    try std.testing.expectEqual(@as(usize, 41_021_440), Draft.Layout.of(.full).saved);
-    try std.testing.expectEqual(@as(usize, 20_930_560), Draft.Layout.of(.half).saved);
+    try std.testing.expectEqual(@as(usize, 25_862_144), Draft.Layout.of(.full).saved);
+    try std.testing.expectEqual(@as(usize, 13_266_944), Draft.Layout.of(.half).saved);
 }

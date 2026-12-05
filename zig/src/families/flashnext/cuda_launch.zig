@@ -39,6 +39,9 @@ pub const head_fp8 = @import("cuda_head_fp8.zig");
 pub const batch_gdn_lanes = @import("cuda_batch_gdn_lanes.zig");
 pub const tile_kernels = @import("cuda_tile_kernels.zig");
 pub const gdn = @import("cuda_gdn.zig");
+/// The served geometry's constant set, for the tool mains (flashnext-embed, flashnext-learn) that size a probe
+/// from it rather than from a second copy of the numbers.
+pub const weights = @import("cuda_prompt_wt.zig");
 pub const mlp = @import("cuda_mlp.zig");
 pub const moe = @import("cuda_moe.zig");
 pub const attn = @import("cuda_attn.zig");
@@ -499,6 +502,7 @@ test {
     _ = @import("cuda_heads.zig");
     _ = @import("cuda_batch_kernels.zig");
     _ = @import("cuda_mtp_draft.zig");
+    _ = @import("cuda_stacked_experts.zig");
     _ = fn_back;
     _ = pocket;
     _ = train;

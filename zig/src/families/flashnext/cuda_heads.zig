@@ -3,6 +3,7 @@
 const std = @import("std");
 const gdn = @import("cuda_gdn.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const config = @import("config.zig");
 
 pub const Heads = struct {
     nk: u32,
@@ -10,10 +11,22 @@ pub const Heads = struct {
     q: u32,
     kv: u32,
 
-    /// The checkpoint's whole layer: what one rank holds today, and the MTP head always.
-    pub const full: Heads = .{ .nk = 16, .nv = 48, .q = 24, .kv = 2 };
-    /// One rank's half under the head split: key and value heads halved (1:3 kept), one KV head and its 12 queries.
-    pub const half: Heads = .{ .nk = 8, .nv = 24, .q = 12, .kv = 1 };
+    /// The checkpoint's whole layer: what one rank holds today, and the MTP head always. The served
+    /// geometry's own counts (shape.zig), so a build serves exactly one shape.
+    pub const full: Heads = .{
+        .nk = @intCast(gdn.nk),
+        .nv = @intCast(gdn.nv),
+        .q = @intCast(wt.q_heads),
+        .kv = @intCast(wt.kv_heads),
+    };
+    /// One rank's half under the head split: key, value and query heads halved (2:1 kept of value to key), one KV
+    /// head and the queries that go with it.
+    pub const half: Heads = .{
+        .nk = full.nk / 2,
+        .nv = full.nv / 2,
+        .q = full.q / 2,
+        .kv = full.kv / 2,
+    };
 
     pub fn eql(a: Heads, b: Heads) bool {
         return a.nk == b.nk and a.nv == b.nv and a.q == b.q and a.kv == b.kv;
@@ -80,7 +93,105 @@ comptime {
     std.debug.assert(f.nk == gdn.nk and f.nv == gdn.nv and f.q == wt.q_heads and f.kv == wt.kv_heads);
     std.debug.assert(f.convDim() == gdn.conv_dim and f.projWidth() == gdn.proj_width and f.valueDim() == gdn.value_dim);
     std.debug.assert(f.projN() == wt.proj_n and f.kvRow() == wt.kv_heads * wt.head_dim * 2);
-    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == 3 * h.nk);
+    std.debug.assert(f.valueDim() == wt.out_k); // a DeltaNet row and an attention row are the same width
+    // A half keeps the whole layer's ratios: value heads a key head, queries a KV head, and a query head's
+    // head_dim the value width (which is what lets one projection shape serve both operators).
+    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and
+        h.nv * f.nk == f.nv * h.nk and h.q * f.kv == f.q * h.kv);
+    // the split has a half only while every head count halves
+    std.debug.assert(f.nk % 2 == 0 and f.nv % 2 == 0 and f.q % 2 == 0 and f.kv % 2 == 0);
+}
+
+/// One parsed field that is not the geometry this build serves: the config's name for it, the value it holds and
+/// the value the kernels and buffers are sized with.
+pub const Wrong = struct { name: []const u8, got: usize, want: usize };
+
+/// The first parsed field that is not this build's geometry, or null. `rms_norm_eps` is the one float the kernels
+/// take, so it reports its name with no counts.
+pub fn geometryMismatch(c: *const config.Config) ?Wrong {
+    const wants = [_]Wrong{
+        .{ .name = "hidden_size", .got = c.hidden, .want = wt.dims },
+        .{ .name = "num_hidden_layers", .got = c.layers, .want = wt.layers_n },
+        .{ .name = "vocab_size", .got = c.vocab, .want = wt.vocab },
+        .{ .name = "num_attention_heads", .got = c.heads, .want = wt.q_heads },
+        .{ .name = "num_key_value_heads", .got = c.kv_heads, .want = wt.kv_heads },
+        .{ .name = "head_dim", .got = c.head_dim, .want = wt.head_dim },
+        .{ .name = "num_experts", .got = c.experts, .want = wt.experts_n },
+        .{ .name = "num_experts_per_tok", .got = c.topk, .want = wt.slots - 1 },
+        .{ .name = "moe_intermediate_size", .got = c.expert_width, .want = wt.moe_w },
+        .{ .name = "shared_expert_intermediate_size", .got = c.shared_width, .want = wt.shared_w },
+        .{ .name = "hc_count", .got = c.hc_count, .want = wt.streams },
+        .{ .name = "hc_lowrank", .got = c.hc_lowrank, .want = wt.low },
+        .{ .name = "linear_num_key_heads", .got = c.key_heads, .want = gdn.nk },
+        .{ .name = "linear_num_value_heads", .got = c.value_heads, .want = gdn.nv },
+        .{ .name = "linear_key_head_dim", .got = c.key_dim, .want = gdn.dk },
+        .{ .name = "linear_value_head_dim", .got = c.value_dim, .want = gdn.dv },
+        .{ .name = "linear_conv_kernel_dim", .got = c.conv, .want = gdn.taps },
+        .{ .name = "indexer_n_heads", .got = c.index_heads, .want = wt.index_heads },
+        .{ .name = "indexer_head_dim", .got = c.index_dim, .want = wt.index_dim },
+        .{ .name = "indexer_budget", .got = c.index_budget, .want = wt.index_top * wt.index_ratio },
+        .{ .name = "indexer_compress_ratio", .got = c.index_ratio, .want = wt.index_ratio },
+    };
+    for (wants) |w| if (w.got != w.want) return w;
+    if (c.eps != wt.eps) return .{ .name = "rms_norm_eps", .got = 0, .want = 0 };
+    return null;
+}
+
+/// The parsed `config.json` against the comptime geometry: a checkpoint of another shape refuses here, at open,
+/// naming the field — the counts below are what every buffer and launch is sized with, so one let through would
+/// mis-run instead of declining.
+pub fn admit(c: *const config.Config) !void {
+    const bad = geometryMismatch(c) orelse return;
+    if (std.mem.eql(u8, bad.name, "rms_norm_eps")) {
+        std.log.err("flashnext: the checkpoint's rms_norm_eps is {d}; this build serves {d}", .{ c.eps, wt.eps });
+    } else {
+        std.log.err("flashnext: the checkpoint's {s} is {d}; this build serves {d}", .{ bad.name, bad.got, bad.want });
+    }
+    return error.UnsupportedCheckpoint;
+}
+
+/// The published layer roles, ten groups of three DeltaNet layers and a full-attention one.
+const served_layer_types = blk: {
+    @setEvalBranchQuota(4096);
+    var s: []const u8 = "";
+    for (0..10) |_| s = s ++ "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\", ";
+    break :blk s[0 .. s.len - 2];
+};
+
+/// Qwen4-35B-A3B's published text config, as the staged checkpoint carries it: the fields this reader reads.
+const served_config = "{\"architectures\": [\"Qwen4MoeForConditionalGeneration\"], \"model_type\": \"qwen4_moe\", " ++
+    "\"quantization\": { \"bits\": 4, \"group_size\": 64, \"mode\": \"affine\" }, \"tie_word_embeddings\": false, " ++
+    "\"text_config\": { \"model_type\": \"qwen4_moe_text\", " ++
+    "\"hidden_size\": 2048, \"num_attention_heads\": 16, \"num_key_value_heads\": 2, \"head_dim\": 256, " ++
+    "\"num_hidden_layers\": 40, \"vocab_size\": 248320, \"rms_norm_eps\": 1e-06, " ++
+    "\"linear_num_key_heads\": 16, \"linear_key_head_dim\": 128, \"linear_num_value_heads\": 32, " ++
+    "\"linear_value_head_dim\": 128, \"linear_conv_kernel_dim\": 4, " ++
+    "\"num_experts\": 256, \"num_experts_per_tok\": 8, \"moe_intermediate_size\": 512, " ++
+    "\"shared_expert_intermediate_size\": 512, \"hc_count\": 4, \"hc_lowrank\": 256, " ++
+    "\"indexer_n_heads\": 4, \"indexer_kv_heads\": 1, \"indexer_head_dim\": 128, \"indexer_budget\": 2048, " ++
+    "\"indexer_compress_ratio\": 4, \"ple_embed_dim\": 2048, \"ple_conv_kernel_size\": 4, " ++
+    "\"ngram_size\": 3, \"heads_per_ngram\": 8, \"ngram_vocab_size_base\": 10000000, " ++
+    "\"make_ngram_vocab_size_divisible_by\": 512, \"split_ngram_parts\": 128, " ++
+    "\"eos_token_id\": 248044, " ++
+    "\"rope_parameters\": { \"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], " ++
+    "\"partial_rotary_factor\": 0.25, \"rope_theta\": 10000000, \"rope_type\": \"default\" }, " ++
+    "\"mtp\": { \"hybrid\": true, \"layer_types\": [\"full_attention\"], " ++
+    "\"mtp_use_hidden_state_from_layer\": null, \"num_hidden_layers\": 1, \"rope_theta\": 10000000 }, " ++
+    "\"layer_types\": [" ++ served_layer_types ++ "] } }";
+
+test "the served Qwen4-35B-A3B config is this build's geometry, and one other shape is refused by name" {
+    var c = try config.parse(std.testing.allocator, served_config);
+    defer c.deinit();
+    try std.testing.expect(geometryMismatch(&c) == null);
+    // a checkpoint of another shape reaches the same refusal a real one would: the field is named, nothing runs
+    const other = try std.mem.replaceOwned(u8, std.testing.allocator, served_config, "\"hc_lowrank\": 256", "\"hc_lowrank\": 320");
+    defer std.testing.allocator.free(other);
+    var d = try config.parse(std.testing.allocator, other);
+    defer d.deinit();
+    const bad = geometryMismatch(&d) orelse return error.UnexpectedlyAdmitted;
+    try std.testing.expectEqualStrings("hc_lowrank", bad.name);
+    try std.testing.expectEqual(@as(usize, 320), bad.got);
+    try std.testing.expectEqual(wt.low, bad.want);
 }
 
 test "the full heads' widths are the checkpoint constants they replace" {

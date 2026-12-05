@@ -134,7 +134,7 @@ pub const Config = draft2.Draft;
 /// vocabulary, and a block of 8 (row 0 the anchor, 7 proposals). Compared against the parsed
 /// config at `open` so a checkpoint trained on another target is refused, not misread.
 pub const n_taps = 5;
-pub const hidden = 2560;
+pub const hidden = @import("cuda_prompt_wt.zig").dims;
 pub const vocab = 248_320;
 pub const block = 8;
 
@@ -2084,7 +2084,8 @@ fn dense(s: *Draft, x: u64, w: u64, out: u64, n: usize, k: usize, rows: usize) !
 /// Bit-identical to `dense` for every (row, j), so the kernels after it — the per-head norm and
 /// rotation, the silu-mul, the dynamic convolution — read exactly the bytes they read before.
 fn denseBatch(s: *Draft, x: u64, w: u64, out: u64, n: usize, k: usize, rows: usize) !void {
-    return s.rows.denseBatch(s.stream, x, w, out, rows, n, k);
+    if (rows <= 16) return s.rows.denseBatch(s.stream, x, w, out, rows, n, k);
+    return s.rows.denseRows(s.stream, x, w, out, rows, n, k);
 }
 
 /// A block-FP8 projection for `rows` rows: the lane matmul over its codes and scale tiles, K sliced

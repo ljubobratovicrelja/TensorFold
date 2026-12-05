@@ -140,7 +140,7 @@ fn runDown(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *c
     const n = down_w.dim(0) + inj_w.dim(0);
     const k8 = down_w.dim(1);
     const kg = k8 / 4;
-    if (n != 324 or k8 != 1280 or gamma.dim(0) != streams * dims) return error.UnexpectedTensor;
+    if (n != flash.weights.low + streams or k8 != flash.weights.wide / 8 or gamma.dim(0) != streams * dims) return error.UnexpectedTensor;
 
     const stacked_w = try gpa.alloc(u8, down_w.bytes.len + inj_w.bytes.len);
     defer gpa.free(stacked_w);
@@ -181,7 +181,7 @@ fn runDown(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *c
     defer part_b.free();
     const tri: flash.Tri = .{ .set = set, .s = stream.* };
     try tri.hcDown(h, pss, scale_b.ptr, norm_b.ptr, w_b.ptr, s_b.ptr, b_b.ptr, out_b.ptr, part_b.ptr, 1e-6, 1, n, k8 * 8, dims, nc, streams, sk);
-    const low: usize = 320;
+    const low = flash.weights.low;
     var act_b = try cuda.DeviceBuffer.alloc(driver, low * 2);
     defer act_b.free();
     var xs_b = try cuda.DeviceBuffer.alloc(driver, (low / 32) * 4);
@@ -191,7 +191,7 @@ fn runDown(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *c
     try tri.hcReduceAct(part_b.ptr, act_b.ptr, xs_b.ptr, inj_out.ptr, sk, 1, streams, low, n, 1);
     const up_n = up_w.dim(0);
     const up_k8 = up_w.dim(1);
-    if (up_n != streams * dims or up_k8 != 40) return error.UnexpectedTensor;
+    if (up_n != streams * dims or up_k8 != low / 8) return error.UnexpectedTensor;
     const up_tiled = try flash.hc.tileWords(gpa, up_w.bytes, up_n, up_k8);
     defer gpa.free(up_tiled);
     const up_scales = try flash.hc.transposeBf16(gpa, up_s.bytes, up_n, up_k8 / 4);
@@ -227,7 +227,7 @@ fn runDown(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *c
     var part4: [4]u8 = undefined;
     try part_b.download(0, &part4);
     const gpu_part: f32 = @bitCast(std.mem.readInt(u32, &part4, .little));
-    const gpu_norm = try gpa.alloc(u16, 320);
+    const gpu_norm = try gpa.alloc(u16, low);
     defer gpa.free(gpu_norm);
     for (gpu_norm, 0..) |*o, i| o.* = std.mem.readInt(u16, got[2 * i ..][0..2], .little);
     const host_part = try flash.hc.firstPartial(gpu_norm, stacked_w[0 .. k8 * 4], stacked_s[0 .. kg * 2], stacked_b[0 .. kg * 2], 10);
@@ -305,12 +305,12 @@ fn runDown(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *c
 }
 
 const proj_names = [_][]const u8{ "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a" };
-const proj_rows = [_]usize{ 10240, 6144, 48, 48 };
+const proj_rows = [_]usize{ flash.gdn.conv_dim, flash.gdn.value_dim, flash.gdn.nv, flash.gdn.nv };
 
 fn runProj(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *cuda.Driver, stream: *cuda.Stream, mapped: *const embed.Mapped, mixed: cuda.DeviceBuffer, xs: cuda.DeviceBuffer, tri: flash.Tri, h: u64, inj: u64, hidden: []const u16) !u32 {
     const prefix = "language_model.model.layers.0.linear_attn.";
-    const k8: usize = 320;
-    const kg: usize = 80;
+    const k8 = flash.weights.wide / 8;
+    const kg = k8 / 4;
     var name: [160]u8 = undefined;
     var n: usize = 0;
     var words_len: usize = 0;
@@ -327,7 +327,7 @@ fn runProj(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, driver: *c
         words_len += ws[i].bytes.len;
         scale_len += ss[i].bytes.len;
     }
-    if (n != 16480) return error.UnexpectedTensor;
+    if (n != flash.weights.proj_n) return error.UnexpectedTensor;
     const k = k8 * 8;
     const row = try gpa.alloc(u16, k);
     defer gpa.free(row);

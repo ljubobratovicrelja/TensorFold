@@ -18,10 +18,12 @@ pub fn on() bool {
 }
 
 /// Whether hc_w's read-out takes its normed rows from the writeback: a table-backed down projection
-/// (the bf16 lane's, or TF_FLASHNEXT_HC_FP8's), nothing kept, 64 rows or more, our glue.
+/// (the bf16 lane's, or TF_FLASHNEXT_HC_FP8's), nothing kept, 64 rows or more, our glue. The writeback and the
+/// read-out share one fused launch only at the served geometry's row width, so the check is that width itself
+/// rather than a second copy of the number.
 pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-    return n >= 64 and (hc_w.down.native != null or hc_w.fp8 != null) and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
-        streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
+    return n >= 64 and (hc_w.down.native != null or hc_w.fp8 != null) and std.meta.eql(keep, parts.HcKeep{}) and
+        dims == wt.dims and streams == wt.streams and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
 }
 
 /// The pass's pending writeback with hc_w's normalize in the same launch: the normed rows readoutNative reads.

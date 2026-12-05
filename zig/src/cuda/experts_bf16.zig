@@ -1,4 +1,5 @@
-//! bf16 experts (experts_bf16.cu): a checkpoint's bf16 weights in mma fragment blocks, relu^2 up, fp32 or bf16 down.
+//! bf16 experts (experts_bf16.cu): a checkpoint's bf16 weights in mma fragment blocks, relu^2 or SwiGLU up
+//! (the latter over a fused gate+up table, two matrices a unit), fp32 or bf16 down.
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
 const stream_ = @import("stream.zig");
@@ -20,6 +21,8 @@ pub const Bf16Experts = struct {
     fns: [2][3]Function, // decode, prompt; by Epi
     resident: [3]usize, // decode blocks the grid may hold: per SM times SMs
     pack_fn: Function,
+    /// SwiGLU over a fused gate+up table (M = 2 a unit): one instance for decode and prompt rows alike.
+    pair_fn: Function,
 
     pub const cols = 32; // output columns a block
     pub const warps = 4;
@@ -29,6 +32,8 @@ pub const Bf16Experts = struct {
     pub const symbols = struct {
         pub const decode = [3][:0]const u8{ "tf_bf16_experts_up", "tf_bf16_experts_down_f32", "tf_bf16_experts_down_bf16" };
         pub const prompt = [3][:0]const u8{ "tf_bf16_experts_prompt_up", "tf_bf16_experts_prompt_down_f32", "tf_bf16_experts_prompt_down_bf16" };
+        /// SwiGLU's gate and up from one table (body<2, 2, 1, 4>).
+        pub const pair = "tf_bf16_experts_pair";
         pub const pack = "tf_bf16_experts_pack";
     };
 
@@ -36,7 +41,9 @@ pub const Bf16Experts = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.experts_bf16);
         errdefer mod.unload();
-        var e: Bf16Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .pack_fn = try mod.function(symbols.pack) };
+        // an image built before the pair entry has no SwiGLU form at all: name it here, never at a launch
+        const pair_fn = mod.function(symbols.pair) catch return error.Bf16PairNotBuilt;
+        var e: Bf16Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .pack_fn = try mod.function(symbols.pack), .pair_fn = pair_fn };
         for (symbols.decode, symbols.prompt, 0..) |dn, pn, i| {
             e.fns[0][i] = try mod.function(dn);
             e.fns[1][i] = try mod.function(pn);
@@ -51,9 +58,14 @@ pub const Bf16Experts = struct {
 
     /// One call on a plan of at most `items` items: 16 pairs an item in decode, 64 in a prompt.
     pub fn run(e: *const Bf16Experts, s: Stream, prompt: bool, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
-        if (!l.relu2 or l.swiglu or l.limit != 0) return error.OptionNotBuilt;
+        // a layer states one activation: relu^2 (Nemotron's up) or SwiGLU over a pair table (Flash Next's head)
+        if (!l.swiglu and !l.relu2) return error.OptionNotBuilt;
+        if (l.swiglu and l.relu2) return error.OptionNotBuilt;
+        if (l.limit != 0) return error.OptionNotBuilt;
         if (l.width % 32 != 0 or l.dims % 32 != 0) return error.UnexpectedShape; // whole blocks, as pack takes
         const up = epi == .up;
+        // SwiGLU's up reads two matrices a unit (gate, then up); its down is one matrix as any other
+        const pair = up and l.swiglu;
         const kg = (if (up) l.dims else l.width) / 32;
         const nb = (if (up) l.width else l.dims) / cols;
         const ei = @backingInt(epi);
@@ -70,7 +82,8 @@ pub const Bf16Experts = struct {
         for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
         a.add(@as(i32, @intCast(if (up) l.width else l.dims)));
         a.add(skip);
-        try launch_.launch(e.fns[@intFromBool(prompt)][ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
+        const f = if (pair) e.pair_fn else e.fns[@intFromBool(prompt)][ei];
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
     }
 
     /// Bytes of `count` experts' blocks for n outputs from k inputs.
@@ -83,13 +96,24 @@ pub const Bf16Experts = struct {
 
     /// `count` bf16 matrices of n outputs from k inputs at `src` into their blocks at `dst` (bytes(count, n, k)).
     pub fn pack(e: *const Bf16Experts, s: Stream, src: u64, from: Source, dst: u64, count: usize, n: usize, k: usize) !void {
-        if (n % cols != 0 or k % 32 != 0) return error.UnexpectedShape;
-        const per = bytes(1, n, k) / 16;
-        var a: launch_.Args = .{};
-        a.add(src);
-        a.add(@as(i64, @intCast(from.stride)));
-        for ([_]usize{ from.ld, from.n0, from.k0, @intFromBool(from.in_out), n, k }) |v| a.add(@as(i32, @intCast(v)));
-        a.add(dst);
-        try launch_.launch(e.pack_fn, .{ .grid = .{ .x = @intCast((per + 255) / 256), .y = @intCast(count), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+        return packWith(s, e.pack_fn, src, from, dst, count, n, k);
     }
 };
+
+/// The repack kernel alone, for a loader staging a checkpoint (it holds no occupancy table to run the experts).
+pub fn packWith(s: Stream, pack_fn: Function, src: u64, from: Bf16Experts.Source, dst: u64, count: usize, n: usize, k: usize) !void {
+    if (n % Bf16Experts.cols != 0 or k % 32 != 0) return error.UnexpectedShape;
+    const per = Bf16Experts.bytes(1, n, k) / 16;
+    var a: launch_.Args = .{};
+    a.add(src);
+    a.add(@as(i64, @intCast(from.stride)));
+    for ([_]usize{ from.ld, from.n0, from.k0, @intFromBool(from.in_out), n, k }) |v| a.add(@as(i32, @intCast(v)));
+    a.add(dst);
+    try launch_.launch(pack_fn, .{ .grid = .{ .x = @intCast((per + 255) / 256), .y = @intCast(count), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+}
+
+/// `count` SwiGLU pairs as entries `e * 2 + m` (m 0 the gate, 1 the up): the fused stack's own row order.
+/// `Source.stride` is in BF16 elements a matrix (the repack kernel's own unit), `ld` in elements a row.
+pub fn stackSource(n: usize, k: usize) Bf16Experts.Source {
+    return .{ .stride = n * k, .ld = k, .in_out = false };
+}

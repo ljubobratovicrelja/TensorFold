@@ -9,6 +9,7 @@ const mixed = @import("cuda_mixed_experts.zig");
 const projections = @import("cuda_projection_load.zig");
 const dense_split = @import("cuda_dense_split.zig");
 const Cut = @import("cuda_modelopt_experts.zig").Cut;
+const stacks = @import("cuda_stacked_experts.zig");
 const Heads = @import("cuda_heads.zig").Heads;
 const heads_cut = @import("heads_cut.zig");
 
@@ -80,9 +81,12 @@ pub const Layer = struct {
     nq: cuda.DeviceBuffer,
     nc: cuda.DeviceBuffer,
     ple_cw: cuda.DeviceBuffer,
-    /// Packed gate and up for every routed expert plus the shared expert at index 512.
+    /// Packed gate and up for every routed expert plus the shared expert at index 512 (affine-4 tables, or bf16
+    /// blocks when `experts_bf16`: the MTP head's stack without quantizing, TF_FLASHNEXT_MTP_EXPERTS=bf16).
     experts_up: cuda.DeviceBuffer,
     experts_down: cuda.DeviceBuffer,
+    /// `experts_up/down` are BF16 fragment blocks (experts_bf16.cu), not the packed affine-4 tables.
+    experts_bf16: bool = false,
     native_experts: ?mixed.Owned = null,
     /// The input columns of `out` this rank keeps under the dense split (null: the whole projection).
     dense_cut: ?Cut = null,
@@ -202,6 +206,145 @@ fn stackUp(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, g
     const stacked = try stackHalves(gpa, graw, uraw);
     defer gpa.free(stacked);
     return cuda.DeviceBuffer.fromHost(driver, stacked);
+}
+
+/// One quantized matrix set as the packer's face: the routed planes of a BF16 stack, `count` experts of n by k.
+fn ownedExperts(set: *const stacks.Set) OwnedFace {
+    return .{ .face = .{ .w = set.words, .s = set.scales, .b = set.biases, .n = set.n, .k = set.k, .routed = true }, .w = set.words, .s = set.scales, .b = set.biases };
+}
+
+/// A stack-routed layer's two tables on the device, and which kernel family reads them.
+const StackTables = struct {
+    up: cuda.DeviceBuffer,
+    down: cuda.DeviceBuffer,
+    /// True: BF16 blocks (experts_bf16.cu); false: the packed group-32 affine-4 tables.
+    bf16: bool = false,
+};
+
+/// A layer whose routed experts are BF16 stacks (`mlp.experts.gate_up_proj` and `mlp.experts.down_proj`, no
+/// `.weight`, no scale planes: the MTP head's layout), by the route in force (TF_FLASHNEXT_MTP_EXPERTS).
+fn stackedExperts(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, mlp_root: []const u8) !StackTables {
+    return switch (stacks.Route.current()) {
+        // the shipped default: quantized at load into the packed affine-4 tables (cuda_stacked_experts.zig)
+        .affine4 => blk: {
+            const q = try quantizedStack(gpa, driver, stream, store, pack_fn, mlp_root);
+            break :blk .{ .up = q.up, .down = q.down };
+        },
+        // BF16 rows repacked as they are: no quantize, the checkpoint's own expert numbers
+        .bf16 => blk: {
+            const b = try bf16Stack(gpa, driver, stream, store, mlp_root);
+            break :blk .{ .up = b.up, .down = b.down, .bf16 = true };
+        },
+    };
+}
+
+/// `stackedExperts`' affine-4 route: the stack quantized to group-32 planes, then packed as the expert kernel reads.
+fn quantizedStack(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, mlp_root: []const u8) !struct { up: cuda.DeviceBuffer, down: cuda.DeviceBuffer } {
+    var buf: [200]u8 = undefined;
+    // each plane copied before the store moves to the next shard: the head's experts and its shared one may be apart
+    const fused = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}));
+    if (fused.dtype != .bf16 or fused.bytes.len != experts_n * 2 * moe_w * dims * 2) return error.UnexpectedTensor;
+    const gu = try gpa.dupe(u8, fused.bytes);
+    defer gpa.free(gu);
+    const separate = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.experts.down_proj", .{mlp_root}));
+    if (separate.dtype != .bf16 or separate.bytes.len != experts_n * dims * moe_w * 2) return error.UnexpectedTensor;
+    const dn = try gpa.dupe(u8, separate.bytes);
+    defer gpa.free(dn);
+    var gate = try stacks.read(gpa, .{ .fused = gu }, moe_w, dims, experts_n, false);
+    defer gate.deinit(gpa);
+    var up = try stacks.read(gpa, .{ .fused = gu }, moe_w, dims, experts_n, true);
+    defer up.deinit(gpa);
+    var down = try stacks.read(gpa, .{ .stacked = dn }, dims, moe_w, experts_n, false);
+    defer down.deinit(gpa);
+    // the shared expert: dense BF16 rows, its own three matrices, quantized here as the routed ones are
+    var shared: [3]stacks.Set = undefined;
+    var made: usize = 0;
+    defer for (shared[0..made]) |*s| s.deinit(gpa);
+    for ([_][]const u8{ ".shared_expert.gate_proj", ".shared_expert.up_proj", ".shared_expert.down_proj" }, 0..) |name, i| {
+        const n = if (i == 2) dims else moe_w;
+        const k = if (i == 2) moe_w else dims;
+        const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ mlp_root, name }));
+        if (t.dtype != .bf16 or t.bytes.len != n * k * 2 or (i != 2 and t.dim(0) != moe_w)) return error.UnsupportedQuantization;
+        shared[i] = try stacks.read(gpa, .{ .stacked = t.bytes }, n, k, 1, false);
+        made += 1;
+    }
+    var gate_p = try packAll(driver, stream, pack_fn, ownedExperts(&gate), ownedExperts(&shared[0]));
+    defer gate_p.free();
+    var up_p = try packAll(driver, stream, pack_fn, ownedExperts(&up), ownedExperts(&shared[1]));
+    defer up_p.free();
+    var down_p = try packAll(driver, stream, pack_fn, ownedExperts(&down), ownedExperts(&shared[2]));
+    errdefer down_p.free();
+    // gate and up blocks side by side, which is the SwiGLU weight the expert kernel reads
+    return .{ .up = try stackUp(gpa, driver, stream, gate_p, up_p), .down = down_p };
+}
+
+/// Matrices a repack's staging buffer holds: 8 experts' worth is 32 MiB of gate_up and 16 MiB of down, so a
+/// checkpoint-sized stack never sits on the device twice while it is being blocked.
+const stack_chunk = 8;
+
+/// `count` BF16 matrices of n by k from `src` (their own rows, `n * k * 2` bytes each) into `dst` from entry
+/// `first`, through the repack kernel: the blocks experts_bf16.cu's body reads, entry `e * 2 + m` a pair's half.
+fn packStackChunked(driver: *cuda.Driver, stream: *cuda.Stream, pack_fn: cuda.Function, src: []const u8, dst: cuda.DeviceBuffer, first: usize, count: usize, n: usize, k: usize, what: []const u8) !void {
+    const row = n * k * 2;
+    if (src.len != count * row) return error.UnexpectedTensor;
+    const per = cuda.experts.Bf16Experts.bytes(1, n, k);
+    if ((first + count) * per > dst.len) {
+        std.debug.print("flashnext: {s}: {d} experts of {d}x{d} do not fit their {d}-byte table\n", .{ what, count, n, k, dst.len });
+        return error.UnexpectedTensor;
+    }
+    var stage = try cuda.DeviceBuffer.alloc(driver, @min(count, stack_chunk) * row);
+    defer stage.free();
+    var made: usize = 0;
+    while (made < count) : (made += stack_chunk) {
+        const take = @min(stack_chunk, count - made);
+        try stage.upload(0, src[made * row ..][0 .. take * row]);
+        try cuda.experts.bf16.packWith(stream.*, pack_fn, stage.ptr, cuda.experts.bf16.stackSource(n, k), try dst.at((first + made) * per), take, n, k);
+        try stream.synchronize(); // the next chunk reuses the staging buffer this pack read
+    }
+}
+
+/// `stackedExperts`' bf16 route: the checkpoint's BF16 expert rows repacked as mma fragments, no quantize. The
+/// fused `gate_up_proj` must be SwiGLU's own order (each expert's gate rows, then its up); anything else is
+/// refused by name rather than packed as if the halves paired.
+fn bf16Stack(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, mlp_root: []const u8) !struct { up: cuda.DeviceBuffer, down: cuda.DeviceBuffer } {
+    var buf: [200]u8 = undefined;
+    var mod = try cuda.Module.load(driver, cuda.kernels.experts_bf16);
+    defer mod.unload();
+    const pack_fn = try mod.function(cuda.experts.Bf16Experts.symbols.pack);
+    const up_per = cuda.experts.Bf16Experts.bytes(1, moe_w, dims);
+    const down_per = cuda.experts.Bf16Experts.bytes(1, dims, moe_w);
+    var up = try cuda.DeviceBuffer.alloc(driver, (experts_n + 1) * 2 * up_per);
+    errdefer up.free();
+    var down = try cuda.DeviceBuffer.alloc(driver, (experts_n + 1) * down_per);
+    errdefer down.free();
+    // one view of the store live at a time: each block is packed before the reader moves to the next tensor
+    {
+        const fused = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}));
+        if (fused.dtype != .bf16 or fused.bytes.len != experts_n * 2 * moe_w * dims * 2) return error.Bf16ExpertsNeedSwiglu;
+        try packStackChunked(driver, stream, pack_fn, fused.bytes, up, 0, 2 * experts_n, moe_w, dims, "gate_up_proj");
+    }
+    {
+        const separate = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.experts.down_proj", .{mlp_root}));
+        if (separate.dtype != .bf16 or separate.bytes.len != experts_n * dims * moe_w * 2) return error.Bf16ExpertsNeedSwiglu;
+        try packStackChunked(driver, stream, pack_fn, separate.bytes, down, 0, experts_n, dims, moe_w, "down_proj");
+    }
+    // the shared expert, index `experts_n`: its own three matrices, its gate and up side by side as the pair reads
+    {
+        const row = moe_w * dims * 2;
+        const pair = try gpa.alloc(u8, 2 * row);
+        defer gpa.free(pair);
+        const gate = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.weight", .{mlp_root}));
+        if (gate.dtype != .bf16 or gate.bytes.len != row or gate.dim(0) != moe_w) return error.Bf16ExpertsNeedSwiglu;
+        @memcpy(pair[0..row], gate.bytes);
+        const gain = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.up_proj.weight", .{mlp_root}));
+        if (gain.dtype != .bf16 or gain.bytes.len != row or gain.dim(0) != moe_w) return error.Bf16ExpertsNeedSwiglu;
+        @memcpy(pair[row..], gain.bytes);
+        try packStackChunked(driver, stream, pack_fn, pair, up, 2 * experts_n, 2, moe_w, dims, "shared gate_up");
+        const sdn = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.down_proj.weight", .{mlp_root}));
+        if (sdn.dtype != .bf16 or sdn.bytes.len != row or sdn.dim(0) != dims) return error.Bf16ExpertsNeedSwiglu;
+        try packStackChunked(driver, stream, pack_fn, sdn.bytes, down, experts_n, 1, dims, moe_w, "shared down");
+    }
+    return .{ .up = up, .down = down };
 }
 
 /// A layer's Living Weights pocket from its widened shared expert: n neurons' gate, up and output rows, fp32 [n, dims].
@@ -428,14 +571,27 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
     errdefer experts_up.free();
     var experts_down = deadBuf(driver);
     errdefer experts_down.free();
+    // true when `experts_up/down` are bf16 blocks rather than the packed affine-4 tables
+    var experts_bf16 = false;
     if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root}))) {
         native_experts = try mixed.load(gpa, driver, store, mlp_root, world, rank, cut != null);
+    } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}))) {
+        // a BF16 stack (the MTP head's own layer) by the route in force: quantized, or repacked bf16, one rank's
+        if (world != 1 or rank != 0) return error.UnsupportedQuantization;
+        const packed_ = try stackedExperts(gpa, driver, stream, store, pack_fn, mlp_root);
+        experts_up = packed_.up;
+        experts_down = packed_.down;
+        experts_bf16 = packed_.bf16;
+    } else if (!store.has(try std.fmt.bufPrint(&buf, "{s}.switch_mlp.gate_proj.weight", .{mlp_root}))) {
+        // refuse by name: a pack of neither layout would otherwise fail on the first missing plane
+        std.debug.print("flashnext: {s} states no expert layout this loader reads (experts.N.gate_proj.weight, experts.gate_up_proj, or switch_mlp.gate_proj.weight)\n", .{mlp_root});
+        return error.NoExpertLayout;
     } else {
         if (world != 1 or rank != 0) return error.UnsupportedQuantization;
         const legacy = legacy_block: {
             var shared: [3]OwnedFace = .{ blankFace(), blankFace(), blankFace() };
             errdefer for (&shared) |*f| f.free(gpa);
-            // a folder Living Weights taught holds a wider shared expert (its 640 neurons, then the pocket's)
+            // a folder Living Weights taught holds a wider shared expert (its first `moe_w` neurons, then the pocket's)
             const width = (try store.hold(try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.weight", .{mlp_root}))).dim(0);
             if (width < moe_w or (width - moe_w) % 32 != 0 or width - moe_w > max_pocket) return error.UnexpectedTensor;
             if (pocket) |pk| pk.n = width - moe_w;
@@ -491,6 +647,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         .experts_up = experts_up,
         .experts_down = experts_down,
         .native_experts = native_experts,
+        .experts_bf16 = experts_bf16,
         .dense_cut = cut,
         .heads = heads,
     };

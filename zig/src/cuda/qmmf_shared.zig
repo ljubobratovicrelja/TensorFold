@@ -28,7 +28,7 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     try launch.launch(l.shared_down[index], .{
         .grid = .{ .x = @intCast(rows * ((w.n + cols - 1) / cols)) },
         .block = .{ .x = 128 },
-        .shared = if (half) q.halfShared(.bf16) else q.sharedBytes(.bf16, @intCast(bm)),
+        .shared = if (half) q.sharedDownHalfBytes() else q.sharedBytes(.bf16, @intCast(bm)),
     }, s, &a);
 }
 
@@ -61,7 +61,7 @@ test "shared down stride: geometry, output address and stride match the contiguo
         try std.testing.expectEqual(101 + i, Mock.id);
         try std.testing.expectEqual(@as(i32, 28160), Mock.stride);
         try std.testing.expectEqual(@as(u64, 1000), Mock.dest);
-        try std.testing.expectEqual(if (i == 0) q.halfShared(.bf16) else q.sharedBytes(.bf16, q.bucket(rows)), Mock.smem);
+        try std.testing.expectEqual(if (i == 0) q.sharedDownHalfBytes() else q.sharedBytes(.bf16, q.bucket(rows)), Mock.smem);
     }
     var other = w;
     other.mode = .mxfp8;
