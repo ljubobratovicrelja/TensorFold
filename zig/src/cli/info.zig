@@ -100,7 +100,7 @@ test "info prints family, format, context, weights and floor for a cached checkp
 
     var out: std.Io.Writer.Allocating = .init(a);
     try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, root, "Org/Flash"));
-    try std.testing.expect(has(out.written(), "family: Qwen3.8 Flash Next (qwen4_exp)"));
+    try std.testing.expect(has(out.written(), "family: Qwen4 / Flash Next (qwen4 family) (qwen4_exp)"));
     try std.testing.expect(has(out.written(), "format: 6-bit, group 32"));
     try std.testing.expect(has(out.written(), "context: 65536"));
     try std.testing.expect(has(out.written(), try std.fmt.allocPrint(a, "weights: 0.00 GiB ({d} bytes)", .{model_bytes.len + (if (@import("builtin").os.tag == .macos) @as(usize, 0) else @as(usize, 108))})));
