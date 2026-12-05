@@ -22,7 +22,7 @@ pub fn put(a: std.mem.Allocator, out: *json.Object, model_type: []const u8) !voi
 
 /// Qwen 3.5, 3.6, Qwen3.8-27B and Flash-Next cards: a thinking set (generation_config.json) and an instruct set.
 pub fn hasInstruct(model_type: []const u8) bool {
-    for ([_][]const u8{ "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text" }) |t| {
+    for ([_][]const u8{ "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text" }) |t| {
         if (std.mem.eql(u8, model_type, t)) return true;
     }
     return false;
