@@ -50,7 +50,7 @@ pub const index_idw: usize = index_top * index_ratio + index_ratio;
 /// Keys a dense row reads at most before selection starts: (top + 1) x ratio - 1.
 pub const dense_keys: usize = (index_top + 1) * index_ratio - 1;
 /// The model's window (config max_position_embeddings).
-pub const window: usize = 262144;
+pub const window: usize = 1048576;
 pub const ple_layer: usize = 1;
 pub const inj_stride: usize = 16;
 pub const wts_stride: usize = 48;
