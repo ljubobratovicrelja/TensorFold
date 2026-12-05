@@ -63,7 +63,8 @@ const Heads = @import("cuda_heads.zig").Heads;
 
 /// Normed-stream partial sums a row: D / 256 blocks of each stream.
 pub const pss_n = (dims / 256) * streams;
-/// The widest projection row: the DeltaNet's q|k|v|z|b|a (attention's q|k|v|indexer is 13952).
+/// The widest projection row: the DeltaNet's q|k|v|z|b|a, wider than an attention row's q|k|v|indexer at the
+/// served geometry (both are derived in cuda_prompt_wt.zig, so this follows a geometry change).
 pub const proj_row = @max(gdn.proj_width, proj_n);
 /// Attention rows a _chunks launch takes (its scratch: rows x nch x heads x dim fp32).
 pub const att_rows = parts.att_rows;
@@ -266,7 +267,7 @@ pub fn Pass(comptime Tri: type) type {
                     a.add(dst);
                     a.add(cint(dims));
                     a.add(cint(streams));
-                    // One CTA a row; the kernel walks the row's 2560 channels `streams` times.
+                    // One CTA a row; the kernel walks the row's `dims` channels `streams` times.
                     try cuda.launch.launch(self.k.mean4, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, self.stream, &a);
                     break :collapse dst;
                 },
@@ -581,6 +582,8 @@ pub fn Pass(comptime Tri: type) type {
             const e = experts_n + 1;
             const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
             if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan);
+            // the head's own layer when its stack was packed bf16 rather than quantized (TF_FLASHNEXT_MTP_EXPERTS)
+            if (lw.experts_bf16) return self.bf16Experts(lw, n, pairs, plan);
             if (n >= 64) {
                 // prompt rows on 64-pair factored tiles, expert_rows' bits
                 try self.k.router.route(self.stream, s.picks, pairs, e, tk.fexp_tile, plan);
@@ -593,6 +596,24 @@ pub fn Pass(comptime Tri: type) type {
             const items = cdiv(pairs, rows_tile) + e;
             try self.k.moe.run(self.stream, true, s.mixed, dims, slots, lw.experts_up.ptr, dims / 32, moe_w / 32, plan, s.moe_act, moe_w, items);
             try self.k.moe.run(self.stream, false, s.moe_act, moe_w, 0, lw.experts_down.ptr, moe_w / 32, dims / 32, plan, s.y, dims, items);
+        }
+
+        /// moeBlock's experts through the bf16 kernels: the head's own layer when its stack was packed as bf16 rows
+        /// (TF_FLASHNEXT_MTP_EXPERTS=bf16). SwiGLU over the fused gate+up table, down to fp32 in `y` as the
+        /// affine-4 pair kernel's does — same plan, same rows, same buffers; only the weights' format differs.
+        fn bf16Experts(self: *Self, lw: *const Layer, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
+            const s = self.s;
+            const be = if (self.k.bf16) |*b| b else return error.MtpExpertsKernelNotLoaded;
+            const e = experts_n + 1;
+            // the pair entry walks an item's pairs 16 at a time, so a plan tile only has to bound `cnt`: the
+            // decode tile serves prompt rows too, the 64-pair tile never exceeds what one call walks here
+            const prompt = n >= 64;
+            const plan_tile = if (prompt) tk.fexp_tile else rows_tile;
+            try self.k.router.route(self.stream, s.picks, pairs, e, plan_tile, plan);
+            const items = cdiv(pairs, plan_tile) + e;
+            const l: cuda.experts.Layer = .{ .format = .bf16, .up = lw.experts_up.ptr, .down = lw.experts_down.ptr, .width = moe_w, .dims = dims, .experts = e, .swiglu = true };
+            try be.run(self.stream, prompt, .up, .{ .x = s.mixed, .stride = dims, .slots = slots }, l, plan, s.moe_act, items, -1);
+            try be.run(self.stream, prompt, .down_f32, .{ .x = s.moe_act, .stride = moe_w }, l, plan, s.y, items, -1);
         }
 
         // ---- the pass ------------------------------------------------------------------------------------------

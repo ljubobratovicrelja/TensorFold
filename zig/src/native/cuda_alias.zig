@@ -1,4 +1,5 @@
-//! The config model_types a CUDA family reads: its own, then its wrappers' (as Bolt's nemotron_h_omni).
+//! The config model_types a CUDA family reads: its own, then its `also_model_types` — a wrapper's tag (Bolt's
+//! nemotron_h_omni) or a sibling publisher's for the same operators (Flash Next's qwen4_moe).
 const std = @import("std");
 
 /// The other config model_types a family reads (`also_model_types`).

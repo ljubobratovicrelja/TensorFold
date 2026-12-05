@@ -7,9 +7,9 @@ const prompt = flash.prompt;
 const batch = prompt.batch;
 const train = flash.train;
 const Trainer = train.Trainer(flash.Tri);
-const dims = 2560;
-const layers_n = 48;
-const slots = 6;
+const dims = flash.weights.dims;
+const layers_n = flash.weights.layers_n;
+const slots = flash.weights.slots;
 
 fn fetch(d: *const cuda.Driver, gpa: std.mem.Allocator, ptr: u64, n: usize) ![]u8 {
     const out = try gpa.alloc(u8, n);

@@ -161,6 +161,145 @@ pub fn experts(gpu: Gpu) !void {
     check.pass("bf16 experts: a row alone, beside 36 others and in the prompt form gives the same bytes", .{});
 }
 
+// ---- SwiGLU over a fused pair table (body<2, 2, 1, 4>): the MTP head's own expert form, no quantize ----
+
+const PE = 4; // routed experts; the shared one is expert PE
+const PW = 64; // outputs a half (two 32-column blocks)
+const PD = 128; // inputs
+const PROWS = 9; // rows at two picks each: 18 pairs, two decode items
+
+/// `experts` with SwiGLU instead of relu^2: the same harness, the same references, the pair entry's arithmetic.
+pub fn pair(gpu: Gpu) !void {
+    const a = gpu.gpa;
+    var rng = std.Random.DefaultPrng.init(0x9a71);
+    const r = rng.random();
+    const experts_n = PE + 1; // the shared expert last, as the family stacks it
+    const gu = try a.alloc(u16, experts_n * 2 * PW * PD); // [E][2W][D]: gate rows then up, a fused block
+    defer a.free(gu);
+    for (gu) |*v| v.* = bf((r.float(f32) - 0.5) * 0.5);
+    const dn = try a.alloc(u16, experts_n * PD * PW); // [E][D][W]
+    defer a.free(dn);
+    for (dn) |*v| v.* = bf((r.float(f32) - 0.5) * 0.5);
+
+    const sms: usize = @intCast(try gpu.ctx.attribute(.multiprocessor_count));
+    var kx = try Bf16.load(gpu.d, sms);
+    defer kx.unload();
+    var mod = try cuda.Module.load(gpu.d, cuda.kernels.experts);
+    defer mod.unload();
+    const router = try grouped.Router.resolve(mod);
+    var s = try cuda.Stream.init(gpu.d, false);
+    defer s.deinit();
+
+    const one_up = Bf16.bytes(1, PW, PD);
+    const one_down = Bf16.bytes(1, PD, PW);
+    var up = try cuda.DeviceBuffer.alloc(gpu.d, experts_n * 2 * one_up);
+    defer up.free();
+    var down = try cuda.DeviceBuffer.alloc(gpu.d, experts_n * one_down);
+    defer down.free();
+    var src_gu = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(gu));
+    defer src_gu.free();
+    var src_dn = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(dn));
+    defer src_dn.free();
+    // the fused stack's own order: entry e * 2 is expert e's gate, e * 2 + 1 its up
+    try cuda.experts.bf16.packWith(s, kx.pack_fn, src_gu.ptr, cuda.experts.bf16.stackSource(PW, PD), up.ptr, 2 * experts_n, PW, PD);
+    try kx.pack(s, src_dn.ptr, .{ .stride = PD * PW, .ld = PW, .in_out = false }, down.ptr, experts_n, PD, PW);
+    try s.synchronize();
+    try check.expect(up.len == Bf16.bytes(experts_n * 2, PW, PD) and down.len == Bf16.bytes(experts_n, PD, PW), "bf16 experts pair: the tables' bytes", .{});
+
+    const layer: ex_.Layer = .{ .format = .bf16, .up = up.ptr, .down = down.ptr, .width = PW, .dims = PD, .experts = experts_n, .swiglu = true };
+    const g: ex_.Grouped = .{ .bf16 = &kx };
+
+    const slots = 2; // one routed pick and the shared expert a row
+    const x = try a.alloc(u16, PROWS * PD);
+    defer a.free(x);
+    for (x) |*v| v.* = bf(r.float(f32) * 2 - 1);
+    const picks = try a.alloc(i32, PROWS * slots);
+    defer a.free(picks);
+    for (0..PROWS) |row| {
+        picks[row * slots] = @intCast(r.uintLessThan(usize, PE));
+        picks[row * slots + 1] = PE;
+    }
+
+    // expert e's gate or up weight, output o from input i, as the fused block states it
+    const fused = struct {
+        fn at(h: []const u16, e: usize, gate: bool, o: usize, i: usize) f64 {
+            return f(h[(e * 2 + @intFromBool(!gate)) * PW * PD + o * PD + i]);
+        }
+    }.at;
+    const downAt = struct {
+        fn at(h: []const u16, e: usize, o: usize, i: usize) f64 {
+            return f(h[(e * PD + o) * PW + i]);
+        }
+    }.at;
+
+    // the float64 reference: act = bf16(bf16(silu(bf16(g))) * bf16(u)), y = act . down
+    const act_ref = try a.alloc(f64, PROWS * slots * PW);
+    defer a.free(act_ref);
+    const y_ref = try a.alloc(f64, PROWS * slots * PD);
+    defer a.free(y_ref);
+    const mag = try a.alloc(f64, PROWS * slots * PD);
+    defer a.free(mag);
+    for (0..PROWS * slots) |pr| {
+        const ex: usize = @intCast(picks[pr]);
+        const row = pr / slots;
+        for (0..PW) |o| {
+            var gate: f64 = 0;
+            var gain: f64 = 0;
+            for (0..PD) |i| {
+                gate += f(x[row * PD + i]) * fused(gu, ex, true, o, i);
+                gain += f(x[row * PD + i]) * fused(gu, ex, false, o, i);
+            }
+            const gv = f(bf(@floatCast(gate)));
+            const uv = f(bf(@floatCast(gain)));
+            const silu = f(bf(@floatCast(gv / (1 + @exp(-gv)))));
+            act_ref[pr * PW + o] = f(bf(@floatCast(silu * uv)));
+        }
+        for (0..PD) |o| {
+            var acc: f64 = 0;
+            var m: f64 = 0;
+            for (0..PW) |i| {
+                const t = act_ref[pr * PW + i] * downAt(dn, ex, o, i);
+                acc += t;
+                m += @abs(t);
+            }
+            y_ref[pr * PD + o] = acc;
+            mag[pr * PD + o] = m;
+        }
+    }
+
+    var dx = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(x));
+    defer dx.free();
+    var whole: [3][]u8 = undefined;
+    var got = [3]bool{ false, false, false };
+    defer for (whole, got) |w, ok| if (ok) a.free(w);
+    for ([_]bool{ false, true }) |prompt| {
+        const run = try oneCase(gpu, router, g, s, layer, dx.ptr, picks, PROWS, slots, prompt);
+        defer for (run) |b| a.free(b);
+        const act_h = std.mem.bytesAsSlice(u16, run[0]);
+        var worst: f64 = 0;
+        for (act_h, act_ref) |gv, want| worst = @max(worst, @abs(f(gv) - want) / @max(@abs(want), 1e-3));
+        try check.expect(worst <= 1.0 / 64.0, "bf16 experts pair {s}: up off by {e} (relative)", .{ if (prompt) "prompt" else "decode", worst });
+        const y32 = std.mem.bytesAsSlice(f32, run[1]);
+        var worst_y: f64 = 0;
+        for (y32, y_ref, mag) |gv, want, m| worst_y = @max(worst_y, @abs(@as(f64, gv) - want) / @max(m, 1e-6));
+        try check.expect(worst_y <= 1e-5, "bf16 experts pair {s}: fp32 down off by {e} of its terms' magnitude", .{ if (prompt) "prompt" else "decode", worst_y });
+        if (!prompt) {
+            for (run, &whole, &got) |b, *w, *ok| {
+                w.* = try a.dupe(u8, b);
+                ok.* = true;
+            }
+        } else for (run, whole, [_][]const u8{ "pair prompt up", "pair prompt fp32 down", "pair prompt bf16 down" }) |b, w, what| try check.sameBytes(what, b, w);
+        check.pass("bf16 experts pair: {d} rows x {d} pairs ({s}) SwiGLU up within {e}, fp32 down within {e} of the float64 reference", .{ PROWS, slots, if (prompt) "prompt, items of 64" else "decode, items of 16", worst, worst_y });
+    }
+    // a row alone gives the pairs it gave beside the others: the gate and up it pairs are its own
+    for ([_]usize{ 0, 5, PROWS - 1 }) |row| {
+        const run = try oneCase(gpu, router, g, s, layer, dx.ptr + row * PD * 2, picks[row * slots ..][0..slots], 1, slots, false);
+        defer for (run) |b| a.free(b);
+        for (run, whole, [_]usize{ PW * 2, PD * 4, PD * 2 }, [_][]const u8{ "pair row up", "pair row fp32 down", "pair row bf16 down" }) |b, w, per, what| try check.sameBytes(what, b, w[row * slots * per ..][0 .. slots * per]);
+    }
+    check.pass("bf16 experts pair: a row alone, beside others and in the prompt form gives the same bytes", .{});
+}
+
 /// Plan, up and both downs over `rows` rows; returns act, fp32 y and bf16 y.
 fn oneCase(gpu: Gpu, router: grouped.Router, g: ex_.Grouped, s: cuda.Stream, l: ex_.Layer, x: u64, picks: []const i32, rows: usize, slots: usize, prompt: bool) ![3][]u8 {
     const pairs = rows * slots;

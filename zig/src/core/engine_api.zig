@@ -266,6 +266,12 @@ pub const Family = struct {
     decision_formats: []const []const u8 = &.{},
 };
 
+/// The `model_type` tags Flash Next's operators are served under: Qwen3.8-Flash-Next publishes `qwen4_exp`, and
+/// Qwen4-35B-A3B publishes `qwen4_moe`, repeating the same operators at its own geometry. The set is exact — no
+/// other `qwen4_*` name is this family (Qwen4's dense `qwen4` is another engine) — and the canonical tag is first:
+/// the family's `model_type` is the first tag, and every `also_model_types` after it (`cuda_alias.reads`).
+pub const qwen4_tags = [_][]const u8{ "qwen4_exp", "qwen4_moe" };
+
 /// The math an NVFP4 checkpoint runs: its own (FP4 rows into NVFP4 layers, FP8 into FP8 ones), or bf16 rows throughout.
 pub const Precision = enum { checkpoint, full };
 
@@ -289,7 +295,9 @@ pub const Open = struct {
     /// --no-ple is implemented by the native CUDA Flash Next engine alone; elsewhere the flag would be silently ignored.
     pub fn noPleRefusal(o: Open, backend: []const u8) ?[]const u8 {
         if (!o.no_ple) return null;
-        if (std.mem.eql(u8, backend, "cuda") and std.mem.eql(u8, o.model_type, "qwen4_exp")) return null;
+        if (std.mem.eql(u8, backend, "cuda")) for (qwen4_tags) |tag| {
+            if (std.mem.eql(u8, o.model_type, tag)) return null;
+        };
         return "--no-ple detaches Flash Next's n-gram table and is a native CUDA flag; serve without it here";
     }
     dir: []const u8,
@@ -603,6 +611,25 @@ pub const keepalive = @import("keepalive.zig");
 /// A model folder's original files kept before --slide first teaches it, its hold and its rollback (originals.zig).
 pub const originals = @import("originals.zig");
 pub const save_guard = @import("save_guard");
+
+test "qwen4_tags: Flash Next's two tags, exact, and --no-ple admits both of them on CUDA only" {
+    const t = std.testing;
+    try t.expectEqualSlices([]const u8, &.{ "qwen4_exp", "qwen4_moe" }, &qwen4_tags);
+    // the canonical tag is first: the family's `model_type` and every registry's row order read the first entry
+    try t.expectEqualStrings("qwen4_exp", qwen4_tags[0]);
+    // exact, not by prefix: another `qwen4_*` name is not this family (dense Qwen4 is another engine)
+    for ([_][]const u8{ "qwen4", "qwen4_text", "qwen4_ex", "qwen4_exp2", "qwen4_moe_text", "qwen4_moe_vision" }) |tag| {
+        for (qwen4_tags) |served| try t.expect(!std.mem.eql(u8, served, tag));
+    }
+    // --no-ple detaches the n-gram table in the engine both tags open, so both are admitted there and nowhere else
+    for (qwen4_tags) |tag| {
+        try t.expect(Open.noPleRefusal(.{ .dir = "d", .model_type = tag, .no_ple = true }, "cuda") == null);
+        try t.expect(Open.noPleRefusal(.{ .dir = "d", .model_type = tag, .no_ple = true }, "metal") != null);
+    }
+    try t.expect(Open.noPleRefusal(.{ .dir = "d", .model_type = "qwen4", .no_ple = true }, "cuda") != null);
+    try t.expect(Open.noPleRefusal(.{ .dir = "d", .model_type = "qwen3_5_moe", .no_ple = true }, "cuda") != null);
+    try t.expect(Open.noPleRefusal(.{ .dir = "d", .model_type = "qwen4_moe" }, "cuda") == null); // the flag alone refuses
+}
 
 test {
     _ = @import("engine_api_test.zig");

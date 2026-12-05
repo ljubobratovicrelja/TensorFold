@@ -1,4 +1,5 @@
-//! Layer 47's full attention for one decode token at position 0: project, prepare, attend, gate, project out.
+//! The served model's last layer's full attention for one decode token at position 0: project, prepare, attend,
+//! gate, project out.
 
 const std = @import("std");
 const cuda = @import("cuda");
@@ -6,19 +7,24 @@ const core = @import("core");
 const hc = @import("cuda_hc.zig");
 const qmm = @import("cuda_qmm.zig");
 
-const dims: usize = 2560;
-const q_heads: usize = 24;
-const kv_heads: usize = 2;
-const head_dim: usize = 256;
-const index_heads: usize = 4;
-const index_dim: usize = 128;
-const half: usize = 32;
-const eps: f32 = 1e-6;
+const wt = @import("cuda_prompt_wt.zig");
+
+const dims = wt.dims;
+const q_heads = wt.q_heads;
+const kv_heads = wt.kv_heads;
+const head_dim = wt.head_dim;
+const index_heads = wt.index_heads;
+const index_dim = wt.index_dim;
+const half = wt.half;
+const eps = wt.eps;
 const attn_scale: f32 = 0.0625;
-const proj_n: usize = q_heads * 2 * head_dim + 2 * kv_heads * head_dim + (index_heads + 1) * index_dim;
-const out_k: usize = q_heads * head_dim;
-const nch: usize = 3;
-const prefix = "language_model.model.layers.47.self_attn.";
+const proj_n = wt.proj_n;
+const out_k = wt.out_k;
+/// The dense row's chunks: the served geometry's dense read (wt.dense_nch).
+const nch = wt.dense_nch;
+/// The probe reads the served model's last layer, which is a full-attention one (every fourth is).
+const layer = wt.layers_n - 1;
+const prefix = "language_model.model.layers." ++ std.fmt.comptimePrint("{d}", .{layer}) ++ ".self_attn.";
 
 const Gap = struct { off: usize, steps: u32, at: usize };
 
@@ -202,10 +208,10 @@ pub fn decode(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver, 
     const kn = file.get(prefix ++ "k_norm.weight") orelse return error.MissingTensor;
     const iqn = file.get(prefix ++ "indexer.q_layernorm.weight") orelse return error.MissingTensor;
     if (!qn.is(.bf16, &.{head_dim}) or !kn.is(.bf16, &.{head_dim}) or !iqn.is(.bf16, &.{index_dim})) return error.UnexpectedTensor;
-    if (proj_n != 13952) return error.UnexpectedTensor;
-
     const stacked = try stitch(gpa, &parts);
     defer gpa.free(stacked.words);
+    // the four parts stitch into one projection row (shape.zig's proj_n), at this layer's width
+    if (stacked.words.len != proj_n * (dims / 8) * 4) return error.UnexpectedTensor;
     defer gpa.free(stacked.scales);
     defer gpa.free(stacked.biases);
     var lane = try qmm.pack(gpa, stacked.words, stacked.scales, stacked.biases, proj_n, dims / 8);

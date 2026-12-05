@@ -19,6 +19,7 @@ const kvl = @import("cuda_kv_lanes.zig");
 const tapring = @import("cuda_tap_ring.zig");
 const bt = @import("cuda_batch_state.zig");
 const d2 = @import("cuda_drafter2.zig");
+const api = @import("engine_api");
 const be = lanes.backend;
 const ring = 1024;
 /// Streams a round takes at most (a round with more live streams takes them in turns).
@@ -29,7 +30,11 @@ pub const captured_head_entries = [_][]const u8{ "_rmsnorm", "_add_streams" };
 /// `Tri` launches our glue, or a captured set's. `open` loads the checkpoint and serves greedy or keyed draws.
 pub fn Namespace(comptime Tri: type) type {
     return struct {
-        pub const model_type = "qwen4_exp";
+        /// This family's canonical tag: Qwen3.8-Flash-Next's (engine_api.qwen4_tags, first).
+        pub const model_type = api.qwen4_tags[0];
+        /// Qwen4-35B-A3B's tag for the same operators at its own geometry: `native/cuda.zig` opens this family for
+        /// either tag (`cuda_families.serving`) and `cuda_families.families` lists the family once per tag.
+        pub const also_model_types: []const []const u8 = api.qwen4_tags[1..];
         /// --drafter is accepted here: DFlash2 drafts beside the MTP head, which stays the default
         /// (`cuda_refusal.family` and `cuda_drafted.wrap` both read these off `native`, the
         /// namespace this file returns — a decl on the module root is not seen).

@@ -98,7 +98,7 @@ fn topk(r: *Rig, g: *const cuda.route_rows.RouteRows, experts: usize, k: usize, 
     for (counts, 0..) |m, c| {
         picks[c] = try r.out(m * slots * 4);
         wts[c] = try r.out(m * slots * 4);
-        try g.topk(r.s, dl, ld, experts, k, picks[c], wts[c], slots, m, shared);
+        try g.topk(r.s, dl, ld, experts, k, picks[c], wts[c], slots, m, shared, 0);
     }
     const p = try r.back(i32, picks[counts.len - 1], most * slots);
     const wt = try r.back(f32, wts[counts.len - 1], most * slots);

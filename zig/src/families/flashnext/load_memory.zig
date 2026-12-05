@@ -1,6 +1,8 @@
 //! The preflight floor is checked before checkpoint buffers or shaders are made.
 const std = @import("std");
 pub const prompt = @import("prompt_memory.zig");
+/// The served geometry: the one number set the loaders, the kernels' launches and this floor all read.
+pub const shape = @import("shape.zig");
 pub const weights_plan = @import("load_weights.zig");
 const window = struct {
     const trained = prompt.trained;
@@ -31,12 +33,16 @@ pub const Plan = struct {
 pub fn plan(weights: u64, capacity: usize) !Plan {
     if (capacity < window.trained or capacity > window.maximum or capacity % 4 != 0) return error.ContextTooLong;
     const cap: u64 = capacity;
-    const so = 48 * 128 * 128 * 4;
+    // One DeltaNet recurrence state: every value head's dk by dv, fp32.
+    const so = shape.value_dim * shape.dk * 4;
+    // A position of attention cache: bf16 keys and values of every KV head, the indexer's raw key, and padding.
+    const position = 2 * shape.kv_heads * shape.head_dim * 2 + shape.index_dim * 2 + 64;
     return .{
         .weights = weights,
         .prompts = 2 * prompt.bytes(),
-        .attention = 13 * cap * (2304 + 64),
-        .states = 36 * (1 + 16 + 4) * (prompt.CS_ROW + so),
+        // the full-attention layers and the MTP head's own cache
+        .attention = (shape.attn_n + 1) * cap * position,
+        .states = shape.linear_n * (1 + 16 + 4) * (prompt.CS_ROW + so),
         .selectors = 2 * selector(prompt.PMAX, cap) + selector(16, cap) + 2 * (16 * cap + 16 * 2051 * 4 + 4096),
     };
 }

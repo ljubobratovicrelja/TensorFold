@@ -84,8 +84,14 @@ test "the stop rule: per draft above zero, the running product below it, every d
 pub const max_rows: usize = 32;
 /// A drafting round's rows at most: a shared verify's (TF_FLASHNEXT_WINDOW_ROWS lowers it; 0: each alone).
 pub const round_rows: usize = 64;
-/// qmm.split_for(2560, 2560): fc_embedding and fc_hidden sum K in four slices, in order.
-pub const fc_sk: usize = 4;
+/// The fc projections' K slices, from their own shape as every packed weight's are (`qmmf.splitK`): the two
+/// [dims, dims] fc's read the same rows of the streams in the same slices, so they share the count.
+pub const fc_sk: usize = @intCast(cuda.qmmf.splitK(dims, dims));
+comptime {
+    // the head's two fc's are square at the served hidden: a shape whose slices fell outside splitK's range
+    // would silently read a different sum order than the projection was packed for
+    std.debug.assert(fc_sk >= 1 and fc_sk <= 8 and dims / cuda.qmmf.group % fc_sk == 0);
+}
 /// Head rows one launch takes at most (a prompt's rows go through in pieces).
 pub const piece_rows: usize = 256;
 /// Normed-stream partial sums a row (cuda_batch.zig's pss_n).
@@ -325,10 +331,17 @@ pub const Head = struct {
 
 /// Device bytes the head's weights take beyond the main model's; `fp8`: block-FP8 routed experts (headFp8).
 pub fn headBytes(fp8: bool) usize {
+    return headBytesFor(fp8, false);
+}
+
+/// `headBytes`, with the head's routed experts priced at the route TF_FLASHNEXT_MTP_EXPERTS names: `bf16` packs
+/// the checkpoint's own rows (two bytes a weight) instead of quantizing them (bf16 experts, cuda_prompt_load.zig).
+pub fn headBytesFor(fp8: bool, experts_bf16: bool) usize {
+    const bf16 = experts_bf16 and !fp8; // a block-FP8 stack states no gate_up_proj, so the bf16 route never opens
     const weights = 3 * wt.moe_w * dims;
     const nvfp4 = weights / 2 * 5 / 4;
-    const routed = if (fp8) weights + 3 * (wt.moe_w / 128) * (dims / 128) * 4 else nvfp4;
-    const shared = 3 * wt.shared_w * dims / 2 * 5 / 4;
+    const routed = if (bf16) 2 * weights else if (fp8) weights + 3 * (wt.moe_w / 128) * (dims / 128) * 4 else nvfp4;
+    const shared = if (bf16) 2 * (3 * wt.shared_w * dims) else 3 * wt.shared_w * dims / 2 * 5 / 4;
     const experts = wt.experts_n * routed + shared;
     const attn = (wt.proj_n + dims) * dims / 2 * 5 / 4;
     const draft = 79_591 * dims / 2 * 5 / 4;
@@ -344,8 +357,8 @@ pub const check = @import("cuda_mtp_check.zig").check;
 test "the head's bytes: NVFP4 experts as before, FP8 routed experts a byte a weight and their f32 block scales" {
     const before = wt.experts_n * 3 * wt.moe_w * dims / 2 * 5 / 4 + 3 * wt.shared_w * dims / 2 * 5 / 4 + (wt.proj_n + dims) * dims / 2 * 5 / 4 + 79_591 * dims / 2 * 5 / 4 + 2 * dims * dims / 2 * 5 / 4;
     try std.testing.expectEqual(before + @import("cuda_draw_batch.zig").bytes + @import("cuda_draft_draw.zig").scoreBytes(79_591), headBytes(false));
-    // an expert's three projections: 640 x 2560 bytes and 5 x 20 scales each, against 5/8 of a byte a weight
-    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true) - headBytes(false));
+    // an expert's three projections: moe_w x dims bytes and a f32 block scale each 128 x 128, against 5/8 of a byte a weight
+    try std.testing.expectEqual(wt.experts_n * (3 * (wt.moe_w * dims + (wt.moe_w / 128) * (dims / 128) * 4) - 3 * wt.moe_w * dims * 5 / 8), headBytes(true) - headBytes(false));
 }
 
 test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
