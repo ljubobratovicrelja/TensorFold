@@ -69,14 +69,16 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
 }
 
 // The shared down has one K slice; only the output address changes from the existing BF16-weight product.
-#define TF_SHARED_DOWN(NAME, BM, BN) \
+#define TF_SHARED_DOWN_ST(NAME, BM, BN, ST) \
 extern "C" __global__ void __launch_bounds__(128) NAME( \
         const __nv_bfloat16* x, const unsigned char* w, float scale, float* out, \
         int M, int N, int K, int npad, int ldx, int group, int ldy) { \
-    qmmf_body<BF16, BM, BN, 1, 4, 4, true, false, false>( \
+    qmmf_body<BF16, BM, BN, 1, 4, ST, true, false, false>( \
         x, w, nullptr, scale, out, nullptr, M, N, K, 1, npad, ldx, group, ldy); \
 }
-TF_SHARED_DOWN(tf_qmmf_shared16_half, 16, 32)
+#define TF_SHARED_DOWN(NAME, BM, BN) TF_SHARED_DOWN_ST(NAME, BM, BN, 4)
+// The half tile streams eight K groups a warp: six stages keep five in flight, the same sums.
+TF_SHARED_DOWN_ST(tf_qmmf_shared16_half, 16, 32, 6)
 TF_SHARED_DOWN(tf_qmmf_shared16, 16, 64)
 TF_SHARED_DOWN(tf_qmmf_shared32, 32, 64)
 TF_SHARED_DOWN(tf_qmmf_shared64, 64, 64)
