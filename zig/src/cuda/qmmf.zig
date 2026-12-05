@@ -117,6 +117,15 @@ pub fn halfShared(mode: Mode) u32 {
     return @max(4 * stage, partials);
 }
 
+/// The shared down's half tile stages (qmmf.cu TF_SHARED_DOWN_ST: 16x32, six stages): its own, not the half tile's.
+pub const shared_down_half_stages: u32 = 6;
+
+/// Dynamic shared bytes of tf_qmmf_shared16_half's stages: the 16x32 half tile's stage, six of them.
+pub fn sharedDownHalfBytes() u32 {
+    const stage = (16 * group * 2 + 32 * group * 2 + 127) / 128 * 128;
+    return shared_down_half_stages * stage;
+}
+
 /// MXFP8/BF16 decode calls take half tiles below this many 64-column blocks (TF_QMMF_HALF_BELOW; 0 never): same sums.
 pub const half_below_default: usize = 96;
 
