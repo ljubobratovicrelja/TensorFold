@@ -73,7 +73,7 @@ test "models lists serve-able checkpoints and skips families Zig cannot serve" {
     const code = try run(a, io, &out.writer, null, root, false);
     try std.testing.expectEqual(@as(u8, 0), code);
     const listed = out.written();
-    try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Flash: Qwen3.8 Flash Next (qwen4_exp)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Flash: Qwen4 / Flash Next (qwen4 family) (qwen4_exp)") != null);
     try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Draft") == null);
 }
 
@@ -93,7 +93,7 @@ test "models --json prints the listed checkpoints as one document, and an absent
     const models = parsed.value.object.get("models").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("Org/Flash", models[0].object.get("repo").?.string);
-    try std.testing.expectEqualStrings("Qwen3.8 Flash Next", models[0].object.get("family").?.string);
+    try std.testing.expectEqualStrings("Qwen4 / Flash Next (qwen4 family)", models[0].object.get("family").?.string);
     try std.testing.expectEqualStrings("qwen4_exp", models[0].object.get("model_type").?.string);
 
     var none: std.Io.Writer.Allocating = .init(a);
