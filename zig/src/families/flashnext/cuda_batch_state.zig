@@ -42,7 +42,8 @@ const Layer = load.Layer;
 
 /// Normed-stream partial sums a row: D / 256 blocks of each stream.
 pub const pss_n = (dims / 256) * streams;
-/// The widest projection row: the DeltaNet's q|k|v|z|b|a (attention's q|k|v|indexer is 13952).
+/// The widest projection row: the DeltaNet's q|k|v|z|b|a, wider than an attention row's q|k|v|indexer at the
+/// served geometry (both are derived in cuda_prompt_wt.zig, so this follows a geometry change).
 pub const proj_row = @max(gdn.proj_width, proj_n);
 /// Attention rows a _chunks launch takes (its scratch: rows x nch x heads x dim fp32).
 pub const att_rows: usize = 256;
@@ -175,7 +176,7 @@ pub const Hooks = struct {
     /// `taps_out` is the only consumer.
     tap_ring: u64 = 0,
     tap_rows: usize = 0,
-    /// Which single 2560-wide row of a tapped layer's four-stream output the ring keeps: the read-out's
+    /// Which single hidden-wide row of a tapped layer's four-stream output the ring keeps: the read-out's
     /// mixed row, its normed row, or (the default) the plain mean of the four raw streams.
     tap_source: tapring.TapSource = tapring.TapSource.default,
     /// Per-lane tap destinations for a shared pass, in the order the pass runs its lanes

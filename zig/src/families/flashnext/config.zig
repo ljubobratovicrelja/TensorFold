@@ -5,6 +5,10 @@ const rope_config = @import("rope_config");
 
 pub const Kind = enum { linear_attention, sparse_attention };
 pub const Gate = enum { sigmoid, silu };
+/// How a checkpoint quantises its matrices: MLX's affine words and tables (this engine's own format), or
+/// NVIDIA ModelOpt's mixed precision — MXFP8 dense projections, NVFP4 routed experts, an FP8 n-gram table —
+/// whose readers pick a tensor by its own dtype, never by an affine width.
+pub const Method = enum { affine, modelopt };
 pub const max_layers = 512;
 pub const Mtp = struct { layers: usize = 0, kinds: [16]Kind = @splat(.sparse_attention), hybrid: bool = false, dedicated_embeddings: bool = false, source_layer: ?usize = null, rope_theta: f64 = 10_000_000 };
 
@@ -54,6 +58,12 @@ pub const Config = struct {
     mrope_section: [3]usize,
     eos: [16]u32 = @splat(0),
     eos_count: usize = 0,
+    /// Which reader owns the checkpoint's quantised tensors (`Method`). `declared` answers the affine
+    /// widths of an affine pack; a ModelOpt pack's matrices are chosen by dtype by their own readers.
+    method: Method = .affine,
+    /// The affine width a pack declares. For ModelOpt this is the width its MXFP8 dense projections store —
+    /// 8-bit codes in groups of 32 — the only modelopt format an affine `Spec` can carry; NVFP4 experts
+    /// (group 16) and FP8 n-gram rows are not affine, and `declared` reports null for them.
     global_affine: affine.Spec,
     /// A widths.Widths set by a tensor reader; widths.quantization reads it, so this file imports no core.
     widths: ?*const anyopaque = null,
@@ -99,6 +109,7 @@ pub const Config = struct {
     /// The config's own width for `path`, keys spelled by `canonical` (core/quant/keys.zig): this file imports no core.
     pub fn declared(c: *const Config, path: []const u8, canonical: *const fn ([]const u8) []const u8) !?affine.Spec {
         const wanted = canonical(path);
+        if (c.method == .modelopt) return c.modeloptWidth(wanted, canonical);
         var found = false;
         var answer: ?affine.Spec = c.global_affine;
         var it = c.quant.iterator();
@@ -114,6 +125,29 @@ pub const Config = struct {
             found = true;
         }
         return answer;
+    }
+
+    /// A ModelOpt pack's affine widths. A projection its `quantized_layers` bills as MXFP8 stores 8-bit codes
+    /// in groups of 32 — this engine's existing 8-bit group-32 spec. NVFP4 routed experts (group 16), the FP8
+    /// n-gram table and the BF16 projections a ModelOpt pack leaves unlisted have no affine width: their
+    /// readers pick a tensor by its own dtype (`cuda_projection_load.zig`, `cuda_modelopt_experts.zig`,
+    /// `cuda_ple.zig`), so they answer null here.
+    fn modeloptWidth(c: *const Config, wanted: []const u8, canonical: *const fn ([]const u8) []const u8) !?affine.Spec {
+        const entries = switch (c.quant.get("quantized_layers") orelse return null) {
+            .object => |o| o,
+            else => return null,
+        };
+        var it = entries.iterator();
+        while (it.next()) |item| {
+            if (!std.mem.eql(u8, canonical(item.key_ptr.*), wanted)) continue;
+            const value = item.value_ptr.*;
+            if (value != .object) return error.InvalidModeloptEntry;
+            const algo = value.object.get("quant_algo") orelse return error.InvalidModeloptEntry;
+            if (algo != .string) return error.InvalidModeloptEntry;
+            if (std.mem.eql(u8, algo.string, "MXFP8")) return try affine.Spec.init(8, 32);
+            return null;
+        }
+        return null;
     }
 };
 
@@ -192,15 +226,76 @@ fn quantBlock(root: std.json.ObjectMap, text: std.json.ObjectMap) !std.json.Obje
     return error.MissingAffineConfig;
 }
 
+/// The method a quant block declares: MLX affine (`mlx`, `affine`, or no `quant_method` at all), or NVIDIA
+/// ModelOpt's mixed precision (`modelopt`). Every other spelling stays refused exactly as it was.
+fn quantMethod(quant: std.json.ObjectMap) !Method {
+    const v = quant.get("quant_method") orelse return .affine;
+    if (v == .null) return .affine;
+    if (v != .string) return error.UnsupportedAffineMode;
+    if (std.mem.eql(u8, v.string, "mlx") or std.mem.eql(u8, v.string, "affine")) return .affine;
+    if (std.mem.eql(u8, v.string, "modelopt")) return .modelopt;
+    return error.UnsupportedAffineMode;
+}
+
+/// The ModelOpt layouts the CUDA glue reads: MIXED_PRECISION with an MXFP8 (8-bit group 32) or unlisted BF16
+/// dense projection, NVFP4 (4-bit group 16) routed experts and an FP8 n-gram table. A declared KV-cache
+/// quantisation is refused here as it is in `cuda_config.zig`: the native engine has no fp8 KV-cache reader
+/// for a checkpoint laid out this way, so accepting the rest of the pack would serve wrong keys.
+fn admitModelopt(quant: std.json.ObjectMap) !void {
+    const algo = quant.get("quant_algo") orelse return error.MissingModeloptAlgo;
+    if (algo != .string or !std.mem.eql(u8, algo.string, "MIXED_PRECISION")) return error.UnsupportedModeloptLayout;
+    if (quant.get("kv_cache_quant_algo")) |kv| if (kv != .null) return error.UnsupportedKvCacheQuant;
+    const entries = switch (quant.get("quantized_layers") orelse return) {
+        .object => |o| o,
+        else => return error.InvalidModeloptEntry,
+    };
+    var it = entries.iterator();
+    while (it.next()) |item| {
+        const value = item.value_ptr.*;
+        if (value != .object) return error.InvalidModeloptEntry;
+        const declared_algo = value.object.get("quant_algo") orelse return error.InvalidModeloptEntry;
+        if (declared_algo != .string) return error.InvalidModeloptEntry;
+        if (std.mem.eql(u8, declared_algo.string, "MXFP8")) {
+            if (try optional(value.object, "group_size", 32) != 32) return error.UnsupportedModeloptLayout;
+        } else if (std.mem.eql(u8, declared_algo.string, "NVFP4")) {
+            if (try optional(value.object, "group_size", 16) != 16) return error.UnsupportedModeloptLayout;
+        } else if (!std.mem.eql(u8, declared_algo.string, "FP8")) return error.UnsupportedModeloptLayout;
+    }
+}
+
+/// The `model_type` families this reader takes: Qwen3.8 Flash Next, and Qwen4 MoE, which repeats its operators at a
+/// smaller geometry. The text tower publishes its root's tag with a `_text` suffix, so either spelling names the family.
+const families = [_][]const u8{ "qwen4_exp", "qwen4_moe" };
+
+fn isFamily(name: []const u8) bool {
+    for (families) |f| if (std.mem.eql(u8, f, name)) return true;
+    return false;
+}
+
+/// Refuses a config whose `model_type` is another family's. A root and a text tower naming two families are refused
+/// too: the geometry is read from one and the tag from the other, and no checkpoint publishes that pair.
+fn admitFamily(root: ?std.json.Value, text: ?std.json.Value) !void {
+    var seen: ?[]const u8 = null;
+    for ([_]?std.json.Value{ root, text }) |tag| {
+        const v = tag orelse continue;
+        if (v != .string) return error.NotFlashNext;
+        const name = if (std.mem.endsWith(u8, v.string, "_text")) v.string[0 .. v.string.len - "_text".len] else v.string;
+        if (!isFamily(name)) return error.NotFlashNext;
+        if (seen) |before| if (!std.mem.eql(u8, before, name)) return error.NotFlashNext;
+        seen = name;
+    }
+    if (seen == null) return error.MissingFlashField;
+}
+
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     errdefer parsed.deinit();
     const root = try object(parsed.value);
     const text = if (root.get("text_config")) |v| if (v == .object and v.object.count() > 0) v.object else root else root;
-    const tag = root.get("model_type") orelse text.get("model_type") orelse return error.MissingFlashField;
-    if (tag != .string or !std.mem.eql(u8, tag.string, "qwen4_exp")) return error.NotFlashNext;
+    try admitFamily(root.get("model_type"), text.get("model_type"));
     const quant = try quantBlock(root, text);
-    if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
+    const method = try quantMethod(quant);
+    if (method == .modelopt) try admitModelopt(quant);
     const rope = (rope_config.params(text) catch return error.InvalidFlashConfig) orelse std.json.ObjectMap.empty;
     // `--context` sets Metal's YaRN factor, never the config
     if (rope_config.scaled(text, rope)) |key| {
@@ -255,7 +350,13 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
         .mtp = try mtpConfig(text),
         .mrope_interleaved = try boolean(rope, "mrope_interleaved", true),
         .mrope_section = .{ 11, 11, 10 },
-        .global_affine = try spec(quant, null),
+        .method = method,
+        // a ModelOpt pack's dense projections are MXFP8 (8-bit codes, groups of 32) or BF16; the width an
+        // affine `Spec` can carry is MXFP8's, and `declared` answers null for everything but a listed MXFP8
+        .global_affine = switch (method) {
+            .affine => try spec(quant, null),
+            .modelopt => try affine.Spec.init(8, 32),
+        },
     };
     if (c.layers > max_layers or c.heads % c.kv_heads != 0 or c.value_heads % c.key_heads != 0 or c.topk > c.experts) return error.InvalidFlashShape;
     if (c.conv < 2 or c.hc_count == 0 or c.hc_lowrank == 0 or c.index_ratio == 0 or c.index_heads == 0 or c.index_kv_heads == 0 or c.index_heads % c.index_kv_heads != 0 or c.index_dim == 0 or c.index_budget == 0 or c.index_budget % c.index_ratio != 0) return error.InvalidFlashShape;
@@ -366,4 +467,189 @@ pub fn pleRef(c: *const Config) !PleRef {
         break :blk 0;
     };
     return .{ .eos = eos, .multipliers = multipliers, .sizes = sizes, .offsets = offsets };
+}
+
+/// Qwen/Qwen4-35B-A3B as its served oQ4e pack declares it: the tags, the geometry and the affine block that matter
+/// to this reader; the fields the reader ignores (vision tower, generation, tokenizer) are elided.
+const qwen4_moe =
+    \\{
+    \\  "architectures": ["Qwen4MoeForConditionalGeneration"],
+    \\  "model_type": "qwen4_moe",
+    \\  "quantization": { "bits": 4, "group_size": 64, "mode": "affine" },
+    \\  "vision_config": { "model_type": "qwen4_moe_vision", "depth": 27, "hidden_size": 1152, "patch_size": 16 },
+    \\  "tie_word_embeddings": false,
+    \\  "text_config": {
+    \\    "model_type": "qwen4_moe_text",
+    \\    "hidden_size": 2048,
+    \\    "num_attention_heads": 16,
+    \\    "num_key_value_heads": 2,
+    \\    "head_dim": 256,
+    \\    "num_hidden_layers": 40,
+    \\    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention"],
+    \\    "vocab_size": 248320,
+    \\    "max_position_embeddings": 1048576,
+    \\    "rms_norm_eps": 1e-06,
+    \\    "linear_num_key_heads": 16,
+    \\    "linear_key_head_dim": 128,
+    \\    "linear_num_value_heads": 32,
+    \\    "linear_value_head_dim": 128,
+    \\    "linear_conv_kernel_dim": 4,
+    \\    "num_experts": 256,
+    \\    "num_experts_per_tok": 8,
+    \\    "moe_intermediate_size": 512,
+    \\    "shared_expert_intermediate_size": 512,
+    \\    "hc_count": 4,
+    \\    "hc_lowrank": 256,
+    \\    "indexer_n_heads": 4,
+    \\    "indexer_kv_heads": 1,
+    \\    "indexer_head_dim": 128,
+    \\    "indexer_budget": 2048,
+    \\    "indexer_compress_ratio": 4,
+    \\    "ple_embed_dim": 2048,
+    \\    "ple_conv_kernel_size": 4,
+    \\    "ple_layer_ids": [2],
+    \\    "ngram_size": 3,
+    \\    "heads_per_ngram": 8,
+    \\    "ngram_vocab_size_base": 10000000,
+    \\    "make_ngram_vocab_size_divisible_by": 512,
+    \\    "split_ngram_parts": 128,
+    \\    "output_gate_type": "sigmoid",
+    \\    "eos_token_id": 248044,
+    \\    "rope_parameters": { "mrope_interleaved": true, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default" },
+    \\    "mtp": { "hybrid": true, "layer_types": ["full_attention"], "mtp_use_hidden_state_from_layer": null, "num_hidden_layers": 1, "rope_theta": 10000000 }
+    \\  }
+    \\}
+;
+
+test "Qwen4 MoE is this family: the served oQ4e geometry is admitted" {
+    var c = try parse(std.testing.allocator, qwen4_moe);
+    defer c.deinit();
+    try std.testing.expectEqual(@as(usize, 2048), c.hidden);
+    try std.testing.expectEqual(@as(usize, 40), c.layers);
+    try std.testing.expectEqual(@as(usize, 8192), try c.wide());
+    try std.testing.expectEqual(@as(usize, 8192), try c.convWidth()); // 2 x 16 x 128 keys, 32 x 128 values
+    try std.testing.expectEqual(@as(usize, 256), c.experts);
+    try std.testing.expectEqual(@as(usize, 8), c.topk);
+    try std.testing.expectEqual(@as(usize, 256), c.hc_lowrank);
+    try std.testing.expectEqual(@as(usize, 1), c.ple_count);
+    try std.testing.expect(c.ple[1]);
+    try std.testing.expectEqual(@as(usize, 10_000_000), c.ngram_vocab);
+    try std.testing.expectEqual(@as(usize, 128), c.ngram_shards);
+    try std.testing.expectEqual(@as(usize, 1), c.mtp.layers);
+    try std.testing.expectEqual(Kind.sparse_attention, c.mtp.kinds[0]);
+    try std.testing.expectEqualSlices(u32, &.{248044}, c.eos[0..c.eos_count]);
+    try std.testing.expectEqual(@as(u8, 4), c.global_affine.bits);
+    try std.testing.expectEqual(@as(usize, 64), c.global_affine.group);
+}
+
+test "Qwen3.8 Flash Next keeps its admission: the pinned config is still this family" {
+    var c = try parse(std.testing.allocator, @embedFile("fixtures/config.json"));
+    defer c.deinit();
+    try std.testing.expectEqual(@as(usize, 2560), c.hidden);
+    try std.testing.expectEqual(@as(usize, 48), c.layers);
+    try std.testing.expectEqual(@as(usize, 1), c.mtp.layers);
+    try std.testing.expectEqual(@as(u8, 6), c.global_affine.bits);
+    try std.testing.expectEqual(@as(usize, 32), c.global_affine.group);
+}
+
+/// The affine block `qwen4_moe` declares, and the ModelOpt block its CUDA readers accept in its place.
+const q4_affine = "\"quantization\": { \"bits\": 4, \"group_size\": 64, \"mode\": \"affine\" },";
+const q4_modelopt = "\"quantization_config\": { \"quant_method\": \"modelopt\", \"quant_algo\": \"MIXED_PRECISION\", \"quantized_layers\": { " ++
+    "\"model.language_model.layers.0.mlp.experts\": { \"quant_algo\": \"NVFP4\", \"group_size\": 16 }, " ++
+    "\"model.language_model.layers.0.linear_attn.in_proj_qkv\": { \"quant_algo\": \"MXFP8\", \"group_size\": 32 }, " ++
+    "\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding\": { \"quant_algo\": \"FP8\" } } },";
+
+/// The Qwen4 fixture with its quant block swapped: `extra` is spliced in after the pack's `quant_algo`, so a test
+/// can add a key (a KV-cache declaration) without copying the block.
+fn modeloptFixture(a: std.mem.Allocator, extra: []const u8) ![]u8 {
+    const swapped = try std.mem.replaceOwned(u8, a, qwen4_moe, q4_affine, q4_modelopt);
+    errdefer a.free(swapped);
+    if (extra.len == 0) return swapped;
+    const needle = try std.fmt.allocPrint(a, "\"quant_algo\": \"MIXED_PRECISION\",{s}", .{extra});
+    defer a.free(needle);
+    defer a.free(swapped);
+    return std.mem.replaceOwned(u8, a, swapped, "\"quant_algo\": \"MIXED_PRECISION\",", needle);
+}
+
+/// core/quant/keys.zig's spellings, restated for this module's tests (config.zig imports no core).
+fn canon(key: []const u8) []const u8 {
+    var k = key;
+    for ([_][]const u8{ "model.language_model.", "language_model.model.", "language_model.", "model." }) |prefix| {
+        if (std.mem.startsWith(u8, k, prefix)) {
+            k = k[prefix.len..];
+            break;
+        }
+    }
+    return k;
+}
+
+test "a ModelOpt MIXED_PRECISION pack reads: MXFP8 dense, NVFP4 experts and an FP8 n-gram are admitted" {
+    const bytes = try modeloptFixture(std.testing.allocator, "");
+    defer std.testing.allocator.free(bytes);
+    var c = try parse(std.testing.allocator, bytes);
+    defer c.deinit();
+    try std.testing.expectEqual(Method.modelopt, c.method);
+    // the same geometry the affine fixture reads: switching the quant method changes no shape
+    try std.testing.expectEqual(@as(usize, 2048), c.hidden);
+    try std.testing.expectEqual(@as(usize, 40), c.layers);
+    try std.testing.expectEqual(@as(usize, 256), c.experts);
+    try std.testing.expectEqual(@as(usize, 1), c.ple_count);
+    // MXFP8 is the existing 8-bit group-32 width; the pack's global affine face is that width
+    try std.testing.expectEqual(@as(u8, 8), c.global_affine.bits);
+    try std.testing.expectEqual(@as(usize, 32), c.global_affine.group);
+    const dense = (try c.declared("language_model.model.layers.0.linear_attn.in_proj_qkv", canon)).?;
+    try std.testing.expectEqual(@as(u8, 8), dense.bits);
+    try std.testing.expectEqual(@as(usize, 32), dense.group);
+    // NVFP4 experts, the FP8 n-gram table and the BF16 projections the pack leaves unlisted have no
+    // affine width: the expert, n-gram and projection readers take them by dtype
+    try std.testing.expect((try c.declared("language_model.model.layers.0.mlp.experts", canon)) == null);
+    try std.testing.expect((try c.declared("language_model.model.layers.1.ple.ple_embedding.ngram_embedding", canon)) == null);
+    try std.testing.expect((try c.declared("language_model.model.layers.0.mlp.shared_expert.gate_proj", canon)) == null);
+}
+
+test "a ModelOpt pack that declares an FP8 kv cache is still refused, and an explicit null is admitted" {
+    const with_kv = try modeloptFixture(std.testing.allocator, " \"kv_cache_quant_algo\": \"FP8\",");
+    defer std.testing.allocator.free(with_kv);
+    try std.testing.expectError(error.UnsupportedKvCacheQuant, parse(std.testing.allocator, with_kv));
+    const null_kv = try modeloptFixture(std.testing.allocator, " \"kv_cache_quant_algo\": null,");
+    defer std.testing.allocator.free(null_kv);
+    var c = try parse(std.testing.allocator, null_kv);
+    c.deinit();
+}
+
+test "a ModelOpt block of another layout, or another quant method, is refused" {
+    const not_mixed = try std.mem.replaceOwned(u8, std.testing.allocator, q4_modelopt, "\"quant_algo\": \"MIXED_PRECISION\"", "\"quant_algo\": \"FP8\"");
+    defer std.testing.allocator.free(not_mixed);
+    const mixed = try std.mem.replaceOwned(u8, std.testing.allocator, qwen4_moe, q4_affine, not_mixed);
+    defer std.testing.allocator.free(mixed);
+    try std.testing.expectError(error.UnsupportedModeloptLayout, parse(std.testing.allocator, mixed));
+    const mxfp8_g64 = try modeloptFixture(std.testing.allocator, "");
+    defer std.testing.allocator.free(mxfp8_g64);
+    const widened = try std.mem.replaceOwned(u8, std.testing.allocator, mxfp8_g64, "\"MXFP8\", \"group_size\": 32", "\"MXFP8\", \"group_size\": 64");
+    defer std.testing.allocator.free(widened);
+    try std.testing.expectError(error.UnsupportedModeloptLayout, parse(std.testing.allocator, widened));
+    const other_method = try std.mem.replaceOwned(u8, std.testing.allocator, q4_modelopt, "\"quant_method\": \"modelopt\"", "\"quant_method\": \"bitsandbytes\"");
+    defer std.testing.allocator.free(other_method);
+    const bitsandbytes = try std.mem.replaceOwned(u8, std.testing.allocator, qwen4_moe, q4_affine, other_method);
+    defer std.testing.allocator.free(bitsandbytes);
+    try std.testing.expectError(error.UnsupportedAffineMode, parse(std.testing.allocator, bitsandbytes));
+}
+
+test "another family's tag, and a root and text that disagree, are refused" {
+    // the tag decides the operators, so a tag outside the set is refused before any geometry is read
+    for ([_][]const u8{
+        \\{"model_type": "qwen3_5_moe", "text_config": {"model_type": "qwen3_5_moe_text"}}
+        ,
+        \\{"model_type": "qwen3_5_moe_text"}
+        ,
+        // a root and a text tower of two families would read one family's geometry under the other's tag
+        \\{"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_exp_text"}}
+        ,
+        \\{"model_type": "qwen4_exp", "text_config": {"model_type": "qwen4_moe"}}
+        ,
+        \\{"model_type": 4}
+        ,
+    }) |text| try std.testing.expectError(error.NotFlashNext, parse(std.testing.allocator, text));
+    // a config with no tag at all keeps its own error
+    try std.testing.expectError(error.MissingFlashField, parse(std.testing.allocator, "{}"));
 }

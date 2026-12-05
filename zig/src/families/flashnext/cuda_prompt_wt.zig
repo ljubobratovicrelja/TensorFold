@@ -7,37 +7,44 @@ const hc = @import("cuda_hc.zig");
 const qmm = @import("cuda_qmm.zig");
 const gdn = @import("cuda_gdn.zig");
 
-pub const layers_n: usize = 48;
-pub const linear_n: usize = 36;
-pub const attn_n: usize = 12;
-pub const dims: usize = 2560;
-pub const streams: usize = 4;
-pub const wide: usize = streams * dims;
-pub const low: usize = 320;
-pub const eps: f32 = 1e-6;
-pub const vocab: usize = 248320;
-pub const experts_n: usize = 512;
-pub const slots: usize = 6;
-pub const moe_w: usize = 640;
-/// The shared expert's width. NVIDIA's checkpoint ships 640; the healed top-5 checkpoint ships 1280
-/// (the original 640 rows plus 640 healed ones), so it is its own constant, not `moe_w`.
-pub const shared_w: usize = 1280;
+/// The served geometry, declared in shape.zig (this module's own file for it: see `flashnext_memory`).
+const shape = @import("flashnext_memory").shape;
+
+// The served geometry, Qwen4-35B-A3B's shape, re-exported under the names this family reads. It is declared once,
+// in shape.zig, because the shader-free memory plan lives in another module (flashnext_memory) and must price the
+// same numbers this loader sizes its buffers with.
+pub const layers_n: usize = shape.layers_n;
+pub const linear_n: usize = shape.linear_n;
+pub const attn_n: usize = shape.attn_n;
+pub const dims: usize = shape.dims;
+pub const streams: usize = shape.streams;
+pub const wide: usize = shape.wide;
+pub const low: usize = shape.low;
+pub const eps: f32 = shape.eps;
+pub const vocab: usize = shape.vocab;
+pub const experts_n: usize = shape.experts_n;
+pub const slots: usize = shape.slots;
+pub const moe_w: usize = shape.moe_w;
+/// The shared expert's width: its own constant, never `moe_w`. A learned pocket (`cuda_config.zig`'s
+/// `tensorfold_learned_neurons`) widens the shared expert alone, so the two are equal only by coincidence.
+pub const shared_w: usize = shape.shared_w;
 pub const block_bytes: usize = 160 * 4;
 pub const tile: usize = 16;
-pub const q_heads: usize = 24;
-pub const kv_heads: usize = 2;
-pub const head_dim: usize = 256;
-pub const index_heads: usize = 4;
-pub const index_dim: usize = 128;
-pub const half: usize = 32;
-pub const proj_n: usize = 13952;
-pub const out_k: usize = 6144;
+pub const q_heads: usize = shape.q_heads;
+pub const kv_heads: usize = shape.kv_heads;
+pub const head_dim: usize = shape.head_dim;
+pub const index_heads: usize = shape.index_heads;
+pub const index_dim: usize = shape.index_dim;
+pub const half: usize = shape.half;
+/// An attention projection row and its out row, derived in shape.zig from the head counts above.
+pub const proj_n: usize = shape.proj_n;
+pub const out_k: usize = shape.out_k;
 /// Chunks of 512 keys a row's attention reads at most: 2,048 selected keys plus a tail, or 2,051 dense keys.
 pub const nch: usize = 5;
 pub const dense_nch: usize = 3;
 /// The block indexer (QSA): keys pooled in blocks of 4, a row past 512 complete blocks reads its 512 best.
-pub const index_ratio: usize = 4;
-pub const index_top: usize = 512;
+pub const index_ratio: usize = shape.index_ratio;
+pub const index_top: usize = shape.index_top;
 /// A row's key list: the budget's 2,048 keys plus a tail of up to ratio - 1 (attention.AttnScratch.idw).
 pub const index_idw: usize = index_top * index_ratio + index_ratio;
 /// Keys a dense row reads at most before selection starts: (top + 1) x ratio - 1.
@@ -267,6 +274,8 @@ pub const Store = struct {
                 if (wm.object.contains(name)) return name;
             }
         }
+        // A silent miss is the hardest kind to explain from a log: TF_FLASHNEXT_TRACE_MISSING names each one as it is asked.
+        if (std.c.getenv("TF_FLASHNEXT_TRACE_MISSING") != null) std.debug.print("unresolved {s}\n", .{requested});
         return error.MissingTensor;
     }
 

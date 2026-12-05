@@ -4,6 +4,8 @@ const platform = @import("sys");
 const mtl = @import("metal");
 const fz = @import("replay.zig");
 const config = @import("config.zig");
+/// The served geometry: this engine's buffers are priced from the same numbers the kernels read.
+const shape = @import("flashnext_memory").shape;
 const segments = @import("../../core/segments.zig");
 const index_format = @import("../../core/checkpoint_index.zig");
 const tp_settings = @import("tp_settings.zig");
@@ -279,26 +281,29 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
     };
     m.t = .{
         .h = .{ try B.of(r, MAXR * WIDE * 2), try B.of(r, MAXR * WIDE * 2) },
-        .ssp = try B.of(r, MAXR * 10 * 4 * 4),
-        .part = try B.of(r, 10 * MAXR * 324 * 4),
+        // one 32-group sum a 256-column block, a stream's whole row
+        .ssp = try B.of(r, MAXR * (D / 256) * shape.streams * 4),
+        // the read-out's K slices of the hyper-connection's down rows (the mix's low rank, then inject)
+        .part = try B.of(r, 10 * MAXR * (shape.low + shape.streams) * 4),
         .mixed = try B.of(r, MAXR * D * 2),
-        .inj_a = try B.of(r, MAXR * 4 * 2),
-        .inj_m = try B.of(r, MAXR * 4 * 2),
-        .xs = try B.of(r, 192 * 16 * 4),
-        .p = try B.of(r, MAXR * 16480 * 2),
-        .gout = try B.of(r, MAXR * 6144 * 2),
+        .inj_a = try B.of(r, MAXR * shape.streams * 2),
+        .inj_m = try B.of(r, MAXR * shape.streams * 2),
+        // a DeltaNet row's 32-group sums: `value_dim / 32` a row
+        .xs = try B.of(r, shape.value_dim / 32 * MAXR * 4),
+        .p = try B.of(r, MAXR * shape.proj_width * 2),
+        .gout = try B.of(r, MAXR * shape.value_dim * 2),
         .branch = try B.of(r, MAXR * D * 2),
-        .lg = try B.of(r, MAXR * 513 * 4),
-        .act = try B.of(r, MAXR * 11 * 640 * 2),
-        .pick = try B.of(r, MAXR * 10 * 4),
-        .wts = try B.of(r, MAXR * 10 * 4),
-        .ydown = try B.of(r, MAXR * 11 * D * 2),
-        .q = try B.of(r, MAXR * 24 * 256 * 2),
-        .kout = try B.of(r, MAXR * 2 * 256 * 2),
-        .iq = try B.of(r, MAXR * 4 * 128 * 2),
-        .po = try B.of(r, MAXR * 24 * 16 * 256 * 4),
-        .pm = try B.of(r, MAXR * 24 * 16 * 2 * 4),
-        .aout = try B.of(r, MAXR * 6144 * 2),
+        .lg = try B.of(r, MAXR * (shape.index_top + 1) * 4),
+        .act = try B.of(r, MAXR * shape.slots * shape.moe_w * 2),
+        .pick = try B.of(r, MAXR * shape.topk * 4),
+        .wts = try B.of(r, MAXR * shape.topk * 4),
+        .ydown = try B.of(r, MAXR * shape.slots * D * 2),
+        .q = try B.of(r, MAXR * shape.out_k * 2),
+        .kout = try B.of(r, MAXR * shape.kv_heads * shape.head_dim * 2),
+        .iq = try B.of(r, MAXR * shape.index_heads * shape.index_dim * 2),
+        .po = try B.of(r, MAXR * shape.q_heads * 16 * shape.head_dim * 4),
+        .pm = try B.of(r, MAXR * shape.q_heads * 16 * 2 * 4),
+        .aout = try B.of(r, MAXR * shape.out_k * 2),
         .emb = try B.of(r, MAXR * D * 2),
         .kvp = try B.of(r, MAXR * (WIDE + D) * 2),
         .gated = try B.of(r, MAXR * WIDE * 2),
