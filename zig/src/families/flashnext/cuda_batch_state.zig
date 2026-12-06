@@ -60,8 +60,6 @@ pub const default_chunk: usize = 1536;
 /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).
 pub const max_chunk: usize = 16384;
 const ratio = wt.index_ratio;
-const top = wt.index_top;
-const idw = wt.index_idw;
 pub const cubin_qmm: [:0]const u8 = "_ZN6tf_qmm10qmm_kernelILi32ELi16ELi64ELi1ELi4ELi4ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii";
 pub const qmm_smem: u32 = 9472;
 /// fn_gdn_chain_tpr's staged rows: 2 x 16 steps of q, k, v (128 fp32 each) and g, beta.
@@ -279,6 +277,8 @@ const partRows = sizes.partRows;
 /// Device scratch for chunks of up to `cap` rows.
 pub const Scratch = struct {
     cap: usize,
+    /// The served QSA width, stamped from the engine at allocation: the passes' score, select and chunk launches take it.
+    qsa: wt.Qsa = .default,
     /// The shared expert's stream (cuda_batch_side.zig); null: it runs after the routed experts on the pass's stream.
     side: ?shared.Side = null,
     bufs: std.ArrayList(cuda.DeviceBuffer) = .empty,
@@ -435,7 +435,7 @@ pub const Scratch = struct {
         n += cap * (2 * gdn.nk * gdn.dk + 2 * gdn.nv) * 4;
         n += cap * q_heads * head_dim * 2 + cap * index_heads * index_dim * 2;
         n += att_rows * nch * q_heads * (head_dim + 2) * 4 + cap * out_k * 2 * 2 + cap * (out_k / 32) * 4;
-        n += fused_rows * (idw + 2) * 4 + lanes_bytes;
+        n += fused_rows * (wt.index_idw_max + 2) * 4 + lanes_bytes;
         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
         n += cap * shared_w * 6 + cap * dims * 4;
         n += pairs * moe_w * 2 + (pairs + slots) * dims * 4 + cap * dims * 2;
@@ -494,7 +494,7 @@ pub const Scratch = struct {
         s.po = try s.add(gpa, d, att_rows * nch * q_heads * head_dim * 4);
         s.pm = try s.add(gpa, d, att_rows * nch * q_heads * 4);
         s.pl = try s.add(gpa, d, att_rows * nch * q_heads * 4);
-        s.qids = try s.add(gpa, d, fused_rows * idw * 4);
+        s.qids = try s.add(gpa, d, fused_rows * wt.index_idw_max * 4);
         s.qnk = try s.add(gpa, d, fused_rows * 4);
         s.qspr = try s.add(gpa, d, fused_rows * 4);
         s.lanes_tab = try s.add(gpa, d, lanes_bytes);

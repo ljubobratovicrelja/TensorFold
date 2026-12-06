@@ -5,6 +5,7 @@ const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
 const ranks = @import("cuda_rank_engine.zig");
 const config = @import("cuda_config.zig");
+const wt = @import("cuda_prompt_wt.zig");
 /// The parsed `config.json`, whose geometry `cuda_heads.admit` holds against the comptime constant set.
 const family = @import("config.zig");
 const heads = @import("cuda_heads.zig");
@@ -28,12 +29,19 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     const mode = try config.mode(gpa, io, dir);
     // the checkpoint's geometry against the comptime constant set: another shape declines here, naming the field,
     // before a stream or a buffer exists (cuda_config's table is built from the same constants, so it never
-    // disagrees with them)
-    {
+    // disagrees with them). QSA's selection width is not a shape: --indexer-top-k or the checkpoint's
+    // indexer_budget picks it, bounded by the build's ceiling and the compress ratio.
+    const qsa: wt.Qsa = blk: {
         var cfg = try family.Config.read(gpa, io, dir);
         defer cfg.deinit();
         try heads.admit(&cfg);
-    }
+        const budget: usize = if (o.indexer_top_k) |b| b else cfg.index_budget;
+        break :blk wt.Qsa.fromBudget(budget) catch |err| {
+            std.log.err("flashnext: indexer top-k {d} tokens is not served: a multiple of {d} up to {d}", .{ budget, wt.index_ratio, wt.index_top_max * wt.index_ratio });
+            return err;
+        };
+    };
+    std.log.info("flashnext: QSA selects {d} blocks ({d} tokens) a row", .{ qsa.top, qsa.top * wt.index_ratio });
     if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
     // the decode graph captures each layer's collectives; the dense split adds its own until a later stage qualifies it
@@ -65,6 +73,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     errdefer own.glue.deinit();
     // the attention launches pick the fp8 or bf16 cache entries from this, once, here
     own.glue.kv8 = o.kv8;
+    own.glue.qsa = qsa;
     // a captured set replaces our glue, for comparison, when it holds every entry point this engine launches
     if (captured) |kernels| own.set = try F.comparison(gpa, io, driver, ctx, kernels, o.drafts);
     errdefer if (own.set) |*x| x.deinit();
@@ -88,6 +97,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.engine.chunk = chunk;
     // --kv-cache fp8: every stream's caches and the head's are fp8 rows from here (cuda_seq_bytes.zig prices them)
     own.engine.kv8 = o.kv8;
+    own.engine.qsa = qsa;
     if (own.ranks) |r| {
         r.engine = own.engine;
         own.engine.collective = &r.collective;

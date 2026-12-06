@@ -34,6 +34,7 @@ test "paged launches: prep, pool, tiled QSA, ahead, one-buffer and fused select 
     var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
     d.api.cuLaunchKernel = Capture.launch;
     var g: glue.Glue = undefined;
+    g.qsa = .default;
     g.f.prep = fun(&d, 1);
     g.f.prep_paged = fun(&d, 2);
     g.f.pool = fun(&d, 3);

@@ -72,8 +72,6 @@ pub const att_rows = parts.att_rows;
 pub const default_chunk = parts.default_chunk;
 pub const max_chunk = parts.max_chunk;
 const ratio = wt.index_ratio;
-const top = wt.index_top;
-const idw = wt.index_idw;
 const cubin_qmm: [:0]const u8 = "_ZN6tf_qmm10qmm_kernelILi32ELi16ELi64ELi1ELi4ELi4ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii";
 /// Pairs an expert item takes: the core rows kernel's tile.
 const rows_tile: usize = cuda.experts.RowsExperts.tile;
@@ -541,20 +539,20 @@ pub fn Pass(comptime Tri: type) type {
                     const iq = at.iq + r0 * index_heads * index_dim * 2;
                     const sel = r0 - g0; // this block's rows in the selection buffers
                     // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
-                    if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
+                    if (ends / ratio > s.qsa.top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
                     var a: cuda.Args = .{};
                     a.add(self.seq.scores);
                     a.add(pos);
-                    a.add(s.qids + sel * idw * 4);
+                    a.add(s.qids + sel * s.qsa.idw * 4);
                     a.add(s.qnk + sel * 4);
                     a.add(s.qspr + sel * 4);
                     a.add(cint(nb));
-                    a.add(cint(idw));
-                    a.add(cint(top));
+                    a.add(cint(s.qsa.idw));
+                    a.add(cint(s.qsa.top));
                     a.add(cint(ratio));
                     try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
                     if (!fused) {
-                        const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                        const chunks = cdiv(@min(ends, s.qsa.dense_keys), 512);
                         try self.tri.attnChunks(at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
                         try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
                     }

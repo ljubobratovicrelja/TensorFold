@@ -138,6 +138,8 @@ pub const Engine = struct {
     heads: Heads = .full,
     /// --kv-cache fp8: each stream's attention caches are fp8 rows (cuda_heads.zig), half a bf16 cache's bytes.
     kv8: bool = false,
+    /// --indexer-top-k: the QSA selection width every pass launches with; stamped into the scratch at allocation.
+    qsa: weights.Qsa = .default,
     round_graph: round_graph.Cache = .{},
     /// TF_FLASHNEXT_LAYER_TIME / _DUMP: the target pass's per-layer GPU times, one event pool for the
     /// engine's life (cuda_layer_time.zig). Null unless a flag asks for it, so the unset path has no
@@ -426,6 +428,7 @@ pub const Engine = struct {
         const parts = @import("cuda_batch_state.zig");
         const z: parts.Sizes = .{ .head_rows = if (e.collective != null) @max(rows, parts.head_rows_one) else parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters };
         e.batch_s = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
+        e.batch_s.?.qsa = e.qsa;
         return &e.batch_s.?;
     }
 
