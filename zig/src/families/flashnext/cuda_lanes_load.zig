@@ -71,10 +71,12 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     errdefer own.stream.deinit();
     own.glue = try Glue.load(driver);
     errdefer own.glue.deinit();
-    // the attention launches pick the fp8, k8v4, or bf16 cache entries from this, once, here
+    // the attention launches pick the fp8, k8v4, k16v8, or bf16 cache entries from this, once, here
     heads.kv4v_active = o.kv4v;
+    heads.kv16k_active = o.kv16k;
     own.glue.kv8 = o.kv8;
     own.glue.kv4v = o.kv4v;
+    own.glue.kv16k = o.kv16k;
     own.glue.qsa = qsa;
     // a captured set replaces our glue, for comparison, when it holds every entry point this engine launches
     if (captured) |kernels| own.set = try F.comparison(gpa, io, driver, ctx, kernels, o.drafts);
@@ -112,8 +114,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         if (own.set != null) return error.VisionCapturedSetUnsupported;
         own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
         own.engine.image_factory = own.vision;
-        // --kv-cache fp8/k8v4: the media prep quantizes its keys and values into the fp8/k8v4 rows (cuda_kv.zig)
-        if (o.kv8) own.vision.?.prep8 = if (o.kv4v) own.glue.f.prep_media_k8v4 else own.glue.f.prep_media_kv8;
+        // --kv-cache fp8/k8v4/k16v8: the media prep quantizes its keys and values into the selected cache rows
+        if (o.kv8) own.vision.?.prep8 = if (o.kv16k) own.glue.f.prep_media_k16v8 else if (o.kv4v) own.glue.f.prep_media_k8v4 else own.glue.f.prep_media_kv8;
     }
     errdefer if (own.vision) |v| v.deinit();
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)

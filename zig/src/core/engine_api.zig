@@ -353,6 +353,7 @@ pub const Open = struct {
     recall: bool = false,
     kv8: bool = false, // --kv-cache fp8/k8v4: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
     kv4v: bool = false, // --kv-cache k8v4: asymmetric fp8 keys + packed int4 values (families whose Options take kv4v)
+    kv16k: bool = false, // --kv-cache k16v8: asymmetric bf16 keys + fp8 values (families whose Options take kv16k)
     /// --indexer-top-k: the QSA selection budget in tokens (a multiple of the indexer's compress ratio, up to the
     /// build's ceiling); null: the checkpoint's `indexer_budget`. Families without a sparse indexer refuse it.
     indexer_top_k: ?u32 = null,

@@ -7,6 +7,8 @@ const config = @import("config.zig");
 
 /// Whether `--kv-cache k8v4` (asymmetric fp8 keys + packed int4 values) is active for the served engine.
 pub var kv4v_active: bool = false;
+/// Whether `--kv-cache k16v8` (asymmetric bf16 keys + fp8 values) is active for the served engine.
+pub var kv16k_active: bool = false;
 
 pub const Heads = struct {
     nk: u32,
@@ -60,10 +62,9 @@ pub const Heads = struct {
         return h.kv * wt.head_dim * 2;
     }
 
-    /// Bytes of one position's key rows in the fp8 cache: each KV head's row is head_dim e4m3 codes, then its key and
-    /// value scales (fp32) and 8 zero bytes, so the row stays 16-byte aligned (flashnext_attn.cu's KS).
+    /// Bytes of one position's key rows in the fp8/k8v4/k16v8 cache: e4m3 codes (or bf16 in k16v8) + 16-byte scale trailer.
     pub fn kv8KeyRow(h: Heads) usize {
-        return h.kv * (wt.head_dim + 16);
+        return h.kv * ((if (kv16k_active) wt.head_dim * 2 else wt.head_dim) + 16);
     }
 
     /// Bytes of one position's value rows in the fp8/k8v4 cache: head_dim e4m3 codes, or head_dim/2 packed int4 codes.

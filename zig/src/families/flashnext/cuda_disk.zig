@@ -203,7 +203,8 @@ pub fn Kept(comptime F: type) type {
         /// own directory under the root, so a state kept without a ring is never read as one with it.
         pub fn facts(target: *anyopaque) [3]u64 {
             const c = of(target);
-            const kv_mode: u64 = if (!c.engine.kv8) 0 else if (@import("cuda_heads.zig").kv4v_active) 2 else 1;
+            const h = @import("cuda_heads.zig");
+            const kv_mode: u64 = if (!c.engine.kv8) 0 else if (h.kv16k_active) 3 else if (h.kv4v_active) 2 else 1;
             return .{ @intFromBool(c.head != null), kv_mode, @intFromBool(ringOf(c) != null) };
         }
 
