@@ -240,6 +240,16 @@ pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
     return if (shared >= 512) shared else 0;
 }
 
+/// Token prefix length matching `prompt_ids` through `messages[0 .. end_index + 1]` (inclusive); 0 if unusable.
+pub fn prefixLenAfter(srv: *Server, cx: *Cx, messages: Value, end_index: usize, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8) usize {
+    if (messages != .array or end_index >= messages.array.len or prompt_ids.len == 0) return 0;
+    var scratch: Cx = .{ .a = cx.a, .clear_thinking = cx.clear_thinking, .named_effort = cx.named_effort, .template_fields = cx.template_fields };
+    const prefix = renderIds(srv, &scratch, .{ .array = messages.array[0 .. end_index + 1] }, tools, thinking, effort, false) catch return 0;
+    var matched: usize = 0;
+    while (matched < @min(prompt_ids.len, prefix.len) and prompt_ids[matched] == prefix[matched]) matched += 1;
+    return if (matched > 0 and matched < prompt_ids.len) matched else 0;
+}
+
 /// A closing suffix represents the template's off mode only when no request range wrote it.
 fn templateClosed(rendered: model_text.Rendered, close: []const u8) bool {
     const stripped = @import("reply_text.zig").pyStrip(rendered.text);

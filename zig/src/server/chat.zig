@@ -183,6 +183,30 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
     };
+    var bp_positions: std.ArrayList(u32) = .empty;
+    if (input.prompt == null and srv.info.prompt_cache and input.messages == .array) {
+        const bp_indices = try @import("cache_breakpoints.zig").collectMessageIndices(a, f, input.messages.array.len);
+        for (bp_indices) |msg_idx| {
+            const at: usize = blk: {
+                if (msg_idx == 0 and system_len > 0) {
+                    const role = input.messages.array[0].strField("role") orelse "";
+                    if (std.mem.eql(u8, role, "system")) break :blk system_len;
+                }
+                if (@as(usize, msg_idx) + 1 == input.messages.array.len and rendered.history_len > 0) break :blk rendered.history_len;
+                break :blk prompt_mod.prefixLenAfter(srv, cx, input.messages, msg_idx, input.tools, rendered.ids, thinking, effort);
+            };
+            if (at > 0 and at < rendered.ids.len) {
+                const pos: u32 = @intCast(at);
+                if (std.mem.indexOfScalar(u32, shared.items, pos) == null) try shared.append(a, pos);
+                if (std.mem.indexOfScalar(u32, bp_positions.items, pos) == null) try bp_positions.append(a, pos);
+            }
+        }
+        std.mem.sort(u32, shared.items, {}, std.sort.asc(u32));
+    }
+    var chunks = try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk);
+    if (srv.chunks.step > 0) for (bp_positions.items) |pos| {
+        chunks = try chunk_plan.withCut(a, chunks, pos, rendered.ids.len, srv.chunks.min_chunk);
+    };
     const sampling = try srv.resolveSampling(cx, f, input.temperature, rendered.ids, instruct);
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
@@ -198,8 +222,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .rewind_len = @intCast(rendered.rewind_len),
         .user_end = @intCast(rendered.user_end),
         .shared_prefixes = shared.items,
-        // a cut before the conversation's own text: fresh sessions resume their whole harness
-        .chunks = try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk),
+        // a cut before the conversation's own text and at explicit cache_control breakpoints
+        .chunks = chunks,
         // from the tokens alone, for every request: cached states are keyed by tokens
         .decode_spans = try prompt_mod.replySpans(srv, cx, rendered.ids),
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",

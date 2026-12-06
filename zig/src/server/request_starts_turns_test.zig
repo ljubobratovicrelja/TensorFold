@@ -175,3 +175,82 @@ test "turn starts: dropped reasoning shares the user end but not the reply endpo
     const same = std.mem.indexOfDiff(u32, endpoints[0], endpoints[1]).?;
     try t.expect(same >= before.history_len and same < endpoints[1].len);
 }
+
+test "cache_control breakpoints: shared workspace checkpoint survives and resumes branched subagent" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var files = try fixture.Fixture.init(alloc, 0);
+    defer files.deinit();
+    var problem: []const u8 = "";
+    const hf = try HfText.load(alloc, t.io, files.path, null, alloc, &problem);
+    defer hf.deinit();
+    var f: Fake = .{ .minimum = 1 };
+    const srv = try Server.init(alloc, t.io, f.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false }, null);
+    defer srv.deinit();
+    var store = pc.Store.init(a, f.snapshots(), .{ .planned = false, .min_prompt = 0 }, 8 * @sizeOf(Fake.Saved));
+    defer store.deinit();
+
+    // Turn 1: system + workspace context (marked cache_control) + assistant + user turn 1
+    const cc = try json.newObject(alloc);
+    try cc.put(alloc, "type", .{ .string = "ephemeral" });
+    const ws_msg = try json.newObject(alloc);
+    try ws_msg.put(alloc, "role", .{ .string = "user" });
+    try ws_msg.put(alloc, "content", .{ .string = "workspace repo context and memory block" });
+    try ws_msg.put(alloc, "cache_control", .{ .object = cc });
+
+    var msgs1: std.ArrayList(json.Value) = .empty;
+    try msgs1.append(alloc, try message(alloc, "system", "hermes harness system prompt"));
+    try msgs1.append(alloc, .{ .object = ws_msg });
+    try msgs1.append(alloc, try message(alloc, "assistant", "acknowledged workspace context"));
+    try msgs1.append(alloc, try message(alloc, "user", "task A: inspect file foo"));
+
+    const body1 = try json.newObject(alloc);
+    try body1.put(alloc, "messages", .{ .array = msgs1.items });
+    try body1.put(alloc, "max_tokens", try json.intValue(alloc, 1));
+    var cx1: errors.Cx = .{ .a = alloc };
+    const prep1 = try chat.prepare(srv, &cx1, try openai.chatInput(srv, &cx1, .{ .object = body1 }), Never{});
+    defer srv.release(prep1.preparing, prep1.request);
+    const r1 = prep1.request;
+
+    // Explicit cache_control breakpoint must appear in shared_prefixes.
+    try t.expect(r1.shared_prefixes.len >= 1);
+    const bp_at = r1.shared_prefixes[0];
+    try t.expect(bp_at > 0 and bp_at < r1.history_len);
+
+    const plan1 = try store.beginUser(alloc, r1.prompt, r1.history_len, r1.rewind_len, r1.user_end, r1.shared_prefixes, r1.chunks, null, r1.decode_spans);
+    try t.expectEqual(@as(u32, 0), plan1.from);
+    try t.expect(std.mem.indexOfScalar(u32, plan1.marks, bp_at) != null);
+    f.at = 0;
+    f.sum = 0;
+    for (r1.prompt) |tok| {
+        f.at += 1;
+        f.sum = f.sum *% 31 +% tok;
+        if (std.mem.indexOfScalar(u32, plan1.marks, f.at) != null) {
+            try t.expect(store.keep(r1.prompt, f.at, null, r1.chunks, r1.decode_spans));
+        }
+    }
+
+    // Branched subagent (Anthropic /v1/messages path): same system + workspace context, different follow-up!
+    const anth_raw = (try json.parse(alloc,
+        \\{
+        \\  "model": "m",
+        \\  "max_tokens": 1,
+        \\  "system": "hermes harness system prompt",
+        \\  "messages": [
+        \\    {"role": "user", "content": [{"type": "text", "text": "workspace repo context and memory block", "cache_control": {"type": "ephemeral"}}]},
+        \\    {"role": "assistant", "content": "different subagent reply"},
+        \\    {"role": "user", "content": "task B: run unit tests"}
+        \\  ]
+        \\}
+    )).ok;
+    var cx2: errors.Cx = .{ .a = alloc };
+    const anth_chat = try @import("anthropic_translate.zig").translate(&cx2, anth_raw, false);
+    const prep2 = try chat.prepare(srv, &cx2, try openai.chatInput(srv, &cx2, anth_chat), Never{});
+    defer srv.release(prep2.preparing, prep2.request);
+    const r2 = prep2.request;
+    const plan2 = try store.beginUser(alloc, r2.prompt, r2.history_len, r2.rewind_len, r2.user_end, r2.shared_prefixes, r2.chunks, null, r2.decode_spans);
+
+    // Must resume directly from the shared workspace breakpoint!
+    try t.expectEqual(bp_at, plan2.from);
+}
