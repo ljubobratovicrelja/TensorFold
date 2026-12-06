@@ -4,6 +4,7 @@ const json = @import("json");
 const errors = @import("errors.zig");
 const fields = @import("fields.zig");
 const pyrepr = @import("pyrepr.zig");
+const cache_bp = @import("cache_breakpoints.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
@@ -81,7 +82,7 @@ fn roleIs(v: Value, names: []const []const u8) bool {
     return false;
 }
 
-fn messages(cx: *Cx, value: ?Value, system: ?Value) errors.Refused!Value {
+fn messages(cx: *Cx, value: ?Value, system: ?Value, breakpoints: *std.ArrayList(u32)) errors.Refused!Value {
     const a = cx.a;
     const list = value orelse Value.null;
     if (list != .array or list.array.len == 0) return cx.refuse("messages must be a nonempty array");
@@ -89,15 +90,18 @@ fn messages(cx: *Cx, value: ?Value, system: ?Value) errors.Refused!Value {
     if (system) |sys| if (sys != .null) {
         const ps = try parts(cx, sys);
         for (ps) |p| if (!p.typeIs("text")) return cx.refuse("system accepts text blocks only");
+        var sys_cached = false;
         var joined: std.ArrayList(u8) = .empty;
         for (ps, 0..) |p, i| {
             if (i > 0) try joined.appendSlice(a, "\n\n");
             try joined.appendSlice(a, try string(cx, p.get("text"), "system.text", true));
+            if (cache_bp.hasCacheControl(p)) sys_cached = true;
         }
         const m = try json.newObject(a);
         try m.put(a, "role", .{ .string = "system" });
         try m.put(a, "content", .{ .string = joined.items });
         try out.append(a, .{ .object = m });
+        if (sys_cached) try breakpoints.append(a, 0);
     };
     for (list.array, 0..) |message, index| {
         if (message != .object or !roleIs(message, &.{ "user", "assistant", "system" })) return cx.refuse("message role must be user, assistant or system");
@@ -191,6 +195,9 @@ fn messages(cx: *Cx, value: ?Value, system: ?Value) errors.Refused!Value {
             try item.put(a, "content", .{ .string = "" });
             try out.append(a, .{ .object = item });
         }
+        if (out.items.len > 0 and cache_bp.messageHasCacheControl(message)) {
+            try breakpoints.append(a, @intCast(out.items.len - 1));
+        }
     }
     return .{ .array = out.items };
 }
@@ -209,7 +216,14 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
     const model = try string(cx, body.get("model"), "model", false);
     const chat = try json.newObject(a);
     try chat.put(a, "model", .{ .string = model });
-    try chat.put(a, "messages", try messages(cx, body.get("messages"), body.get("system")));
+    var breakpoints: std.ArrayList(u32) = .empty;
+    try chat.put(a, "messages", try messages(cx, body.get("messages"), body.get("system"), &breakpoints));
+    if (cache_bp.arrayHasCacheControl(body.get("tools"))) try breakpoints.append(a, 0);
+    if (breakpoints.items.len > 0) {
+        var bp_vals = try a.alloc(Value, breakpoints.items.len);
+        for (breakpoints.items, 0..) |idx, i| bp_vals[i] = try json.intValue(a, idx);
+        try chat.put(a, "cache_breakpoints", .{ .array = bp_vals });
+    }
     if (!count) {
         _ = positiveInt(body.get("max_tokens")) orelse return cx.refuse("max_tokens must be a positive integer");
         try chat.put(a, "max_tokens", body.get("max_tokens").?);
@@ -341,4 +355,26 @@ test "document block refuses remote url source" {
     )).ok;
     try std.testing.expectError(error.Refused, translate(&cx, body, false));
     try std.testing.expect(std.mem.indexOf(u8, cx.message, "URLs are not accepted") != null);
+}
+
+test "cache_control on system, tools, and messages produces cache_breakpoints" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const body = (try json.parse(cx.a,
+        \\{
+        \\  "model": "m",
+        \\  "max_tokens": 16,
+        \\  "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+        \\  "tools": [{"name": "t", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+        \\  "messages": [
+        \\    {"role": "user", "content": [{"type": "text", "text": "u1", "cache_control": {"type": "ephemeral"}}]},
+        \\    {"role": "assistant", "content": "a1"},
+        \\    {"role": "user", "content": "u2"}
+        \\  ]
+        \\}
+    )).ok;
+    const translated = try translate(&cx, body, false);
+    const idxs = try cache_bp.collectMessageIndices(cx.a, translated, translated.get("messages").?.array.len);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, idxs);
 }
