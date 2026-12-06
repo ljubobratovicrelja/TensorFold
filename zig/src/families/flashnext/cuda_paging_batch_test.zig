@@ -99,6 +99,7 @@ test "paged grouped prompts: every current attention route receives the sequence
     k.lane = fun(&driver, 3);
     k.select = fun(&driver, 4);
     var s: B.Scratch = undefined;
+    s.qsa = .default;
     s.mixed = 0x100000000;
     s.xsm = 0x200000000;
     s.proj = 0x300000000;

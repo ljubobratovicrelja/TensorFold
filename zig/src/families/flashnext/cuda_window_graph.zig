@@ -27,12 +27,12 @@ pub const Geometry = struct {
     chunks: u32,
     score_grid: u32,
 
-    pub fn at(ends: usize, cap: usize) Geometry {
+    pub fn at(ends: usize, cap: usize, qsa: wt.Qsa) Geometry {
         const ratio = wt.index_ratio;
         const nb = parts.scoreStride(cap);
-        const scored = ends / ratio > wt.index_top;
+        const scored = ends / ratio > qsa.top;
         return .{
-            .chunks = @intCast((@min(ends, wt.dense_keys) + 511) / 512),
+            .chunks = @intCast((@min(ends, qsa.dense_keys) + 511) / 512),
             .score_grid = if (scored) @intCast((@min(nb, (ends + ratio - 1) / ratio) + 63) / 64) else 0,
         };
     }
@@ -111,7 +111,7 @@ pub const Key = struct {
 
     pub fn init(seq: anytype, pos0: usize, rows: usize, s: *const parts.Scratch, scores: u64, model: u64, hooks: parts.Hooks) Key {
         var h: Hash = .{};
-        h.geometry(.at(pos0 + rows, seq.cap));
+        h.geometry(.at(pos0 + rows, seq.cap, s.qsa));
         h.values(&[_]u64{ seq.gen, seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams });
         h.keep(hooks.keep);
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
@@ -128,7 +128,7 @@ pub const HeadKey = struct {
 
     pub fn init(d: anytype, rows: usize, last: bool, scores: bool, input: u64, s: *const parts.Scratch, score_rows: u64) HeadKey {
         var h: Hash = .{};
-        h.geometry(.at(d.len + rows, d.cap));
+        h.geometry(.at(d.len + rows, d.cap, s.qsa));
         h.values(&[_]u64{ d.gen, d.cap, d.kc.ptr, input, d.out.ptr, d.dlogits.ptr, s.h, s.cap, score_rows });
         return .{ .rows = @intCast(rows), .last = last, .scores = scores, .shape = h.shape.final(), .moving = h.moving.final() };
     }
@@ -148,7 +148,7 @@ pub const SharedKey = struct {
         var rows: usize = 0;
         for (lanes) |l| {
             h.fixed(l.rows);
-            h.geometry(.at(l.pos + l.rows, l.seq.cap));
+            h.geometry(.at(l.pos + l.rows, l.seq.cap, s.qsa));
             h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
             h.keep(l.keep);
             rows += l.rows;
@@ -170,7 +170,7 @@ pub const HeadManyKey = struct {
         var h: Hash = .{};
         for (ds, nexts, inputs) |d, nx, input| {
             h.fixed(nx.len);
-            h.geometry(.at(d.len + nx.len, d.cap));
+            h.geometry(.at(d.len + nx.len, d.cap, s.qsa));
             h.values(&[_]u64{ d.gen, d.kc.ptr, d.cap, input, d.out.ptr, d.dlogits.ptr });
         }
         h.values(&[_]u64{ s.h, s.cap, score_rows });

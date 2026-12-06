@@ -39,16 +39,58 @@ pub const half: usize = shape.half;
 /// An attention projection row and its out row, derived in shape.zig from the head counts above.
 pub const proj_n: usize = shape.proj_n;
 pub const out_k: usize = shape.out_k;
-/// Chunks of 512 keys a row's attention reads at most: 2,048 selected keys plus a tail, or 2,051 dense keys.
-pub const nch: usize = 5;
-pub const dense_nch: usize = 3;
-/// The block indexer (QSA): keys pooled in blocks of 4, a row past 512 complete blocks reads its 512 best.
+/// Chunks of 512 keys a row's attention reads at most at `index_top_max`: 8,196 selected ids plus a tail, or
+/// the 8,195 dense ones. Buffers are sized by these; the served width is `Qsa`'s, resolved at open.
+pub const nch: usize = (index_top_max * index_ratio + index_ratio + 511) / 512;
+pub const dense_nch: usize = ((index_top_max + 1) * index_ratio - 1 + 511) / 512;
+/// The block indexer (QSA): keys pooled in blocks of 4, a row past `index_top` complete blocks reads its
+/// `index_top` best unless `--indexer-top-k` says otherwise.
 pub const index_ratio: usize = shape.index_ratio;
 pub const index_top: usize = shape.index_top;
-/// A row's key list: the budget's 2,048 keys plus a tail of up to ratio - 1 (attention.AttnScratch.idw).
+pub const index_top_max: usize = shape.index_top_max;
+/// A row's key list: the budget's keys plus a tail of up to ratio - 1 (attention.AttnScratch.idw).
 pub const index_idw: usize = index_top * index_ratio + index_ratio;
+pub const index_idw_max: usize = index_top_max * index_ratio + index_ratio;
 /// Keys a dense row reads at most before selection starts: (top + 1) x ratio - 1.
 pub const dense_keys: usize = (index_top + 1) * index_ratio - 1;
+pub const dense_keys_max: usize = (index_top_max + 1) * index_ratio - 1;
+
+/// The served selection width, resolved once at open from the checkpoint's `indexer_budget` or
+/// `--indexer-top-k`: a hard top-k of `top` compressed blocks, `idw` key ids a row lists, `dense_keys` the
+/// most a row reads before selection starts, and the 512-key chunk stride the merge and chunk kernels use.
+/// Buffers are sized for `index_top_max`; every launch takes this value, so one build serves any width.
+pub const Qsa = struct {
+    top: usize,
+    idw: usize,
+    dense_keys: usize,
+    chunks: usize,
+
+    pub const default: Qsa = .{
+        .top = shape.index_top,
+        .idw = shape.index_top * shape.index_ratio + shape.index_ratio,
+        .dense_keys = (shape.index_top + 1) * shape.index_ratio - 1,
+        .chunks = ((shape.index_top + 1) * shape.index_ratio - 1 + 511) / 512,
+    };
+
+    /// `top` blocks: the value the select and score kernels take.
+    pub fn resolve(top: usize) !Qsa {
+        const ratio = shape.index_ratio;
+        if (top == 0 or top > shape.index_top_max) return error.IndexerTopKOutOfRange;
+        const keys = (top + 1) * ratio - 1;
+        return .{
+            .top = top,
+            .idw = top * ratio + ratio,
+            .dense_keys = keys,
+            .chunks = (keys + 511) / 512,
+        };
+    }
+
+    /// `budget` tokens, the checkpoint's and llama.cpp's unit: a multiple of the compress ratio.
+    pub fn fromBudget(budget: usize) !Qsa {
+        if (budget == 0 or budget % shape.index_ratio != 0) return error.IndexerTopKBudget;
+        return resolve(budget / shape.index_ratio);
+    }
+};
 /// The model's window (config max_position_embeddings).
 pub const window: usize = 1048576;
 pub const ple_layer: usize = 1;

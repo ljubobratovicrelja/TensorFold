@@ -293,7 +293,7 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
         .p = try B.of(r, MAXR * shape.proj_width * 2),
         .gout = try B.of(r, MAXR * shape.value_dim * 2),
         .branch = try B.of(r, MAXR * D * 2),
-        .lg = try B.of(r, MAXR * (shape.index_top + 1) * 4),
+        .lg = try B.of(r, MAXR * (shape.index_top_max + 1) * 4),
         .act = try B.of(r, MAXR * shape.slots * shape.moe_w * 2),
         .pick = try B.of(r, MAXR * shape.topk * 4),
         .wts = try B.of(r, MAXR * shape.topk * 4),

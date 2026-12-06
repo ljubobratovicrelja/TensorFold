@@ -141,6 +141,7 @@ const attn_n = @import("cuda_prompt_wt.zig").attn_n;
 
 fn windowKey(seq: Seq, pos0: usize, rows: usize, hooks: parts.Hooks) wg.Key {
     var s: parts.Scratch = undefined;
+    s.qsa = .default;
     s.h = 0x3000;
     s.cap = 64;
     return .init(seq, pos0, rows, &s, 0x5000, 0x4000, hooks);
@@ -234,6 +235,7 @@ fn laneOf(d: *const cuda.Driver, seq: *const Seq, bufs: *[2 * linear_n + 4 * att
 
 fn sharedKey(lanes: []const parts.Lane) wg.SharedKey {
     var s: parts.Scratch = undefined;
+    s.qsa = .default;
     s.h = 0x3000;
     s.cap = 64;
     return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false);

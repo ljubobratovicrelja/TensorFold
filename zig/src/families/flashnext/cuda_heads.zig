@@ -107,8 +107,11 @@ comptime {
 pub const Wrong = struct { name: []const u8, got: usize, want: usize };
 
 /// The first parsed field that is not this build's geometry, or null. `rms_norm_eps` is the one float the kernels
-/// take, so it reports its name with no counts.
+/// take, so it reports its name with no counts. `indexer_budget` is not a shape: it is a serving choice, so any
+/// multiple of the ratio up to the build's ceiling is admitted here and the width is resolved at open.
 pub fn geometryMismatch(c: *const config.Config) ?Wrong {
+    if (c.index_budget == 0 or c.index_budget % wt.index_ratio != 0 or c.index_budget / wt.index_ratio > wt.index_top_max)
+        return .{ .name = "indexer_budget", .got = c.index_budget, .want = wt.index_top * wt.index_ratio };
     const wants = [_]Wrong{
         .{ .name = "hidden_size", .got = c.hidden, .want = wt.dims },
         .{ .name = "num_hidden_layers", .got = c.layers, .want = wt.layers_n },
@@ -129,7 +132,6 @@ pub fn geometryMismatch(c: *const config.Config) ?Wrong {
         .{ .name = "linear_conv_kernel_dim", .got = c.conv, .want = gdn.taps },
         .{ .name = "indexer_n_heads", .got = c.index_heads, .want = wt.index_heads },
         .{ .name = "indexer_head_dim", .got = c.index_dim, .want = wt.index_dim },
-        .{ .name = "indexer_budget", .got = c.index_budget, .want = wt.index_top * wt.index_ratio },
         .{ .name = "indexer_compress_ratio", .got = c.index_ratio, .want = wt.index_ratio },
     };
     for (wants) |w| if (w.got != w.want) return w;
@@ -144,6 +146,8 @@ pub fn admit(c: *const config.Config) !void {
     const bad = geometryMismatch(c) orelse return;
     if (std.mem.eql(u8, bad.name, "rms_norm_eps")) {
         std.log.err("flashnext: the checkpoint's rms_norm_eps is {d}; this build serves {d}", .{ c.eps, wt.eps });
+    } else if (std.mem.eql(u8, bad.name, "indexer_budget")) {
+        std.log.err("flashnext: the checkpoint's indexer_budget is {d}; this build serves a multiple of {d} tokens up to {d} (--indexer-top-k)", .{ bad.got, wt.index_ratio, wt.index_top_max * wt.index_ratio });
     } else {
         std.log.err("flashnext: the checkpoint's {s} is {d}; this build serves {d}", .{ bad.name, bad.got, bad.want });
     }
@@ -213,6 +217,38 @@ test "half the heads: 5,120 conv channels, 8,240-wide DeltaNet rows, 3,072 value
     try std.testing.expectEqual(@as(usize, 7296), h.projN());
     try std.testing.expectEqual(@as(usize, 512), h.kvRow());
     try std.testing.expectEqual(h.q / h.kv, Heads.full.q / Heads.full.kv);
+}
+
+test "the indexer budget is a serving width: 4096 is admitted, a non-divisible or over-ceiling one is refused" {
+    const six = try std.mem.replaceOwned(u8, std.testing.allocator, served_config, "\"indexer_budget\": 2048", "\"indexer_budget\": 4096");
+    defer std.testing.allocator.free(six);
+    var a = try config.parse(std.testing.allocator, six);
+    defer a.deinit();
+    try std.testing.expect(geometryMismatch(&a) == null);
+
+    const odd = try std.mem.replaceOwned(u8, std.testing.allocator, served_config, "\"indexer_budget\": 2048", "\"indexer_budget\": 4102");
+    defer std.testing.allocator.free(odd);
+    // the reader itself refuses a budget the compress ratio does not divide
+    try std.testing.expectError(error.InvalidFlashShape, config.parse(std.testing.allocator, odd));
+
+    const wide = try std.mem.replaceOwned(u8, std.testing.allocator, served_config, "\"indexer_budget\": 2048", "\"indexer_budget\": 8196");
+    defer std.testing.allocator.free(wide);
+    var c = try config.parse(std.testing.allocator, wide);
+    defer c.deinit();
+    try std.testing.expectEqualStrings("indexer_budget", (geometryMismatch(&c) orelse return error.UnexpectedlyAdmitted).name);
+}
+
+test "the QSA width resolves from tokens: 4096 doubles the blocks, the default is unchanged" {
+    const six = try wt.Qsa.fromBudget(4096);
+    try std.testing.expectEqual(@as(usize, 1024), six.top);
+    try std.testing.expectEqual(@as(usize, 4100), six.idw);
+    try std.testing.expectEqual(@as(usize, 9), six.chunks);
+    const served = try wt.Qsa.fromBudget(2048);
+    try std.testing.expectEqual(wt.Qsa.default.top, served.top);
+    try std.testing.expectEqual(wt.Qsa.default.idw, served.idw);
+    try std.testing.expectEqual(wt.Qsa.default.chunks, served.chunks);
+    try std.testing.expectError(error.IndexerTopKBudget, wt.Qsa.fromBudget(4098));
+    try std.testing.expectError(error.IndexerTopKOutOfRange, wt.Qsa.fromBudget(8196));
 }
 
 test "one rank holds the whole layer, each of two half of it, and no other world splits" {

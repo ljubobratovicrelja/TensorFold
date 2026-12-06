@@ -51,7 +51,6 @@ const fixed = [_]Fixed{
     .{ .name = "mamba_ssm_dtype", .value = .{ .word = "float32" } },
     .{ .name = "tie_word_embeddings", .value = .{ .flag = false } },
     .{ .name = "mtp_use_dedicated_embeddings", .value = .{ .flag = false } },
-    .{ .name = "indexer_budget", .value = .{ .int = wt.index_top * wt.index_ratio } },
     .{ .name = "indexer_kv_heads", .value = .{ .int = 1 } },
     .{ .name = "ple_embed_dim", .value = .{ .int = wt.dims } },
     .{ .name = "ple_conv_kernel_size", .value = .{ .int = 4 } },
@@ -163,6 +162,13 @@ const learned_key = "tensorfold_learned_neurons";
 pub fn semantics(text: std.json.ObjectMap) ?[]const u8 {
     const eps = float(given(text, "rms_norm_eps") orelse return "rms_norm_eps") orelse return "rms_norm_eps";
     if (@as(f32, @floatCast(eps)) != wt.eps) return "rms_norm_eps"; // the kernels take eps as fp32
+    // the QSA selection width is a serving choice, not a shape: any multiple of the ratio up to the ceiling
+    if (given(text, "indexer_budget") != null) {
+        const b = int(text, "indexer_budget") orelse return "indexer_budget";
+        const cap: i64 = @intCast(wt.index_top_max * wt.index_ratio);
+        const ratio: i64 = @intCast(wt.index_ratio);
+        if (b <= 0 or b > cap or @mod(b, ratio) != 0) return "indexer_budget";
+    }
     for (fixed) |f| if (given(text, f.name)) |v| if (!holds(v, f.value)) return f.name;
     if (rope(text)) |field| return field;
     if (given(text, "layer_types")) |v| {
@@ -302,7 +308,7 @@ test "a changed epsilon, RoPE, gate, activation or layer role is refused by name
         .{ .field = "attn_output_gate", .value = .{ .bool = false }, .refused = "attn_output_gate" },
         .{ .field = "norm_topk_prob", .value = .{ .bool = false }, .refused = "norm_topk_prob" },
         .{ .field = "rope_scaling", .value = .{ .string = "yarn" }, .refused = "rope_scaling" },
-        .{ .field = "indexer_budget", .value = .{ .integer = 4096 }, .refused = "indexer_budget" },
+        .{ .field = "indexer_budget", .value = .{ .integer = 4102 }, .refused = "indexer_budget" },
         .{ .field = "ngram_size", .value = .{ .integer = 4 }, .refused = "ngram_size" },
         .{ .field = "ple_layer_ids", .value = .{ .array = .init(gpa) }, .refused = "ple_layer_ids" },
         .{ .field = "layer_types", .value = .{ .array = .init(gpa) }, .refused = "layer_types" },

@@ -41,9 +41,13 @@ pub const head_dim: usize = 256;
 pub const half: usize = 32;
 pub const index_heads: usize = 4;
 pub const index_dim: usize = 128;
-/// The block indexer (QSA): keys pooled in blocks of 4, a row past 512 complete blocks reads its 512 best.
+/// The block indexer (QSA): keys pooled in blocks of 4. A row past `index_top` complete blocks reads its
+/// `index_top` best. That width is a serving choice (`--indexer-top-k`, in tokens), not a checkpoint constant:
+/// a checkpoint that leaves `indexer_budget` out gets `index_top`, and every buffer is sized for
+/// `index_top_max`, the widest a build serves (2,048 blocks, 8,192 tokens).
 pub const index_ratio: usize = 4;
 pub const index_top: usize = 512;
+pub const index_top_max: usize = 2048;
 /// An attention projection row: each query head's q and gate, k and v of each KV head, then the whole indexer.
 pub const proj_n: usize = (2 * q_heads + 2 * kv_heads) * head_dim + (index_heads + 1) * index_dim;
 /// An attention row's value width: one query head's head_dim apiece (the out projection's K).

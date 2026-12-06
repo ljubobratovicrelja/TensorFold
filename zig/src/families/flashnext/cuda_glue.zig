@@ -114,6 +114,8 @@ pub const Glue = struct {
     mixed: u32 = 0,
     /// --kv-cache fp8: the cache entries run the fp8 kernels, whose rows are half a bf16 row's bytes (cuda_heads.zig).
     kv8: bool = false,
+    /// The served QSA selection width (`--indexer-top-k`): the width every score, select, chunk and merge launch takes.
+    qsa: wt.Qsa = .default,
     hc: cuda.Module,
     attn: cuda.Module,
     emb: cuda.embed_rows.EmbedRows,
@@ -125,6 +127,7 @@ pub const Glue = struct {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var g: Glue = undefined;
         g.mixed = mixedFromEnv();
+        g.qsa = .default;
         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
         errdefer g.hc.unload();
         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
@@ -273,9 +276,9 @@ pub const Glue = struct {
         if (group > tile_heads) return error.RowShape;
         var a: cuda.Args = .{};
         ptrs(&a, &.{ q, kc, vc, pos, po, pm, pl, ids, nk, sparse });
-        ints(&a, &.{ h.q, kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+        ints(&a, &.{ h.q, kv, group, 512, if (qsa) g.qsa.chunks else wt.dense_nch });
         a.add(@as(f32, 0.0625));
-        ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
+        ints(&a, &.{ g.qsa.idw, @intFromBool(qsa) });
         if (pg.pt != 0) a.add(pg);
         const ahead = rows <= ahead_rows;
         // an fp8 cache stages one tile at a time: the decode path takes the one-buffer entry too
@@ -295,7 +298,7 @@ pub const Glue = struct {
         ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
         ints(&a, &.{ h.q, kv, group, 512 });
         a.add(@as(f32, 0.0625));
-        ints(&a, &.{ wt.index_idw, 1 });
+        ints(&a, &.{ g.qsa.idw, 1 });
         if (pg.pt != 0) a.add(pg);
         try go(if (g.kv8) g.f.fused_kv8 else if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
     }
@@ -303,7 +306,7 @@ pub const Glue = struct {
     pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
         var a: cuda.Args = .{};
         ptrs(&a, &.{ po, pm, pl, pos, out, nk, sparse });
-        ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, if (qsa) wt.nch else wt.dense_nch, @intFromBool(qsa) });
+        ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512, if (qsa) g.qsa.chunks else wt.dense_nch, @intFromBool(qsa) });
         try go(g.f.merge, s, .{ rows, h.q, 1 }, tile_head_dim, 0, &a);
     }
 
@@ -323,13 +326,13 @@ pub const Glue = struct {
         ptrs(&a, &.{ iq, pooled, pos, sc });
         if (wt.index_heads == 4) {
             // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
-            ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+            ints(&a, &.{ nb, wt.index_ratio, g.qsa.top, rows });
             if (pg.pt != 0) a.add(pg);
             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
             return go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
         }
         if (pg.pt != 0) return error.RowShape; // pages hold the tiles' four indexer heads only
-        ints(&a, &.{ nb, wt.index_heads, wt.index_ratio, wt.index_top });
+        ints(&a, &.{ nb, wt.index_heads, wt.index_ratio, g.qsa.top });
         try go(g.f.scores, s, .{ rows, cdiv(blocks, 64), 1 }, 256, 0, &a);
     }
 
@@ -360,7 +363,7 @@ pub const Glue = struct {
         if (wt.index_dim != 128 or wt.index_heads != 4) return error.RowShape;
         var a: cuda.Args = .{};
         ptrs(&a, &.{ iq, lp, li, sc });
-        ints(&a, &.{ nb, wt.index_ratio, wt.index_top });
+        ints(&a, &.{ nb, wt.index_ratio, g.qsa.top });
         try go(g.f.scores_lanes, s, .{ cdiv(max_rows, 8), cdiv(max_blocks, 256), lanes }, 256, 0, &a);
     }
 
@@ -371,9 +374,9 @@ pub const Glue = struct {
         if (group > tile_heads) return error.RowShape;
         var a: cuda.Args = .{};
         ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
-        ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
+        ints(&a, &.{ wt.q_heads, kv, group, 512, g.qsa.chunks });
         a.add(@as(f32, 0.0625));
-        ints(&a, &.{ wt.index_idw, 1 });
+        ints(&a, &.{ g.qsa.idw, 1 });
         try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
     }
 
@@ -381,7 +384,7 @@ pub const Glue = struct {
     pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, kv: usize) !void {
         var a: cuda.Args = .{};
         ptrs(&a, &.{ po, pm, pl, li, out, nk, sparse });
-        ints(&a, &.{ wt.q_heads, kv, wt.q_heads / kv, 512, wt.nch, 1 });
+        ints(&a, &.{ wt.q_heads, kv, wt.q_heads / kv, 512, g.qsa.chunks, 1 });
         try go(g.f.merge_lanes, s, .{ rows, wt.q_heads, 1 }, tile_head_dim, 0, &a);
     }
 
