@@ -126,6 +126,16 @@ fn logRejects(s: *const pc.Store, prompt: []const u32, starts: []const u32, span
     for (s.by_position.items) |e| {
         if (e.at <= resumed_at) break;
         const why = rejectReason(s, e, prompt, starts, spans) orelse "QUALIFIES (lookup bug: a longer state matches)";
-        std.log.info("prompt cache trace: skipped state at {d} ({d} tokens): {s}", .{ e.at, e.tokens.len, why });
+        if (std.mem.eql(u8, why, "bytes differ")) {
+            const at = common(e.tokens, prompt);
+            const kept: ?u32 = if (at < e.tokens.len) e.tokens[at] else null;
+            const req: ?u32 = if (at < prompt.len) prompt[at] else null;
+            std.log.info(
+                "prompt cache trace: skipped state at {d} ({d} tokens): bytes differ at {d} (kept {?d} vs request {?d})",
+                .{ e.at, e.tokens.len, at, kept, req },
+            );
+        } else {
+            std.log.info("prompt cache trace: skipped state at {d} ({d} tokens): {s}", .{ e.at, e.tokens.len, why });
+        }
     }
 }
