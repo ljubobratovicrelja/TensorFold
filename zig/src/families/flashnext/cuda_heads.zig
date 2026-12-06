@@ -5,6 +5,9 @@ const gdn = @import("cuda_gdn.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const config = @import("config.zig");
 
+/// Whether `--kv-cache k8v4` (asymmetric fp8 keys + packed int4 values) is active for the served engine.
+pub var kv4v_active: bool = false;
+
 pub const Heads = struct {
     nk: u32,
     nv: u32,
@@ -63,9 +66,9 @@ pub const Heads = struct {
         return h.kv * (wt.head_dim + 16);
     }
 
-    /// Bytes of one position's value rows in the fp8 cache: head_dim e4m3 codes a KV head, no scales of their own.
+    /// Bytes of one position's value rows in the fp8/k8v4 cache: head_dim e4m3 codes, or head_dim/2 packed int4 codes.
     pub fn kv8ValueRow(h: Heads) usize {
-        return h.kv * wt.head_dim;
+        return h.kv * if (kv4v_active) (wt.head_dim / 2) else wt.head_dim;
     }
 
     /// One position's keys at the cache's precision: an fp8 key row carries its two scales beside the codes.

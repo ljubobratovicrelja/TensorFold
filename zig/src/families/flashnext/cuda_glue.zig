@@ -81,11 +81,15 @@ const Fns = struct {
     merge_lanes: cuda.Function,
     chunks_one_paged: cuda.Function,
     fused_paged: cuda.Function,
-    /// The same entries over fp8 caches (--kv-cache fp8): prep, the media prep, chunks, fused.
+    /// The same entries over fp8 caches (--kv-cache fp8) and asymmetric k8v4 caches (--kv-cache k8v4).
     prep_kv8: cuda.Function,
     prep_media_kv8: cuda.Function,
     chunks_kv8: cuda.Function,
     fused_kv8: cuda.Function,
+    prep_k8v4: cuda.Function,
+    prep_media_k8v4: cuda.Function,
+    chunks_k8v4: cuda.Function,
+    fused_k8v4: cuda.Function,
 };
 
 /// The captured entry points our glue replaces, by Triton name (TF_FLASHNEXT_OWNED lists them).
@@ -112,8 +116,9 @@ fn mixedFromEnv() u32 {
 pub const Glue = struct {
     /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
     mixed: u32 = 0,
-    /// --kv-cache fp8: the cache entries run the fp8 kernels, whose rows are half a bf16 row's bytes (cuda_heads.zig).
+    /// --kv-cache fp8 / k8v4: the cache entries run the fp8 or k8v4 kernels (cuda_heads.zig).
     kv8: bool = false,
+    kv4v: bool = false,
     /// The served QSA selection width (`--indexer-top-k`): the width every score, select, chunk and merge launch takes.
     qsa: wt.Qsa = .default,
     hc: cuda.Module,
@@ -189,6 +194,10 @@ pub const Glue = struct {
             .prep_media_kv8 = try g.attn.function("fn_attn_prep_media_kv8"),
             .chunks_kv8 = try g.attn.function("fn_attn_chunks_kv8"),
             .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
+            .prep_k8v4 = try g.attn.function("fn_attn_prep_k8v4"),
+            .prep_media_k8v4 = try g.attn.function("fn_attn_prep_media_k8v4"),
+            .chunks_k8v4 = try g.attn.function("fn_attn_chunks_k8v4"),
+            .fused_k8v4 = try g.attn.function("fn_attn_fused_k8v4"),
         };
         try g.f.chunks.allowDynamicShared(chunkSmem(1));
         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
@@ -200,6 +209,8 @@ pub const Glue = struct {
         try g.f.fused_paged.allowDynamicShared(oneSmem());
         try g.f.chunks_kv8.allowDynamicShared(oneSmem());
         try g.f.fused_kv8.allowDynamicShared(oneSmem());
+        try g.f.chunks_k8v4.allowDynamicShared(oneSmem());
+        try g.f.fused_k8v4.allowDynamicShared(oneSmem());
         return g;
     }
 
@@ -264,7 +275,7 @@ pub const Glue = struct {
         a.add(eps);
         ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
         if (pg.pt != 0) a.add(pg);
-        const f = if (g.kv8) g.f.prep_kv8 else if (pg.pt != 0) g.f.prep_paged else g.f.prep;
+        const f = if (g.kv8) (if (g.kv4v) g.f.prep_k8v4 else g.f.prep_kv8) else if (pg.pt != 0) g.f.prep_paged else g.f.prep;
         try go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
     }
 
@@ -282,7 +293,7 @@ pub const Glue = struct {
         if (pg.pt != 0) a.add(pg);
         const ahead = rows <= ahead_rows;
         // an fp8 cache stages one tile at a time: the decode path takes the one-buffer entry too
-        const f = if (g.kv8) g.f.chunks_kv8 else if (ahead) g.f.chunks_ahead else g.f.chunks_one;
+        const f = if (g.kv8) (if (g.kv4v) g.f.chunks_k8v4 else g.f.chunks_kv8) else if (ahead) g.f.chunks_ahead else g.f.chunks_one;
         const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
         const shared = if (ahead and !g.kv8) chunkSmem(2) else oneSmem();
         try go(if (g.kv8 or pg.pt == 0) f else paged, s, .{ rows, kv, chunks }, 128, shared, &a);
@@ -300,7 +311,7 @@ pub const Glue = struct {
         a.add(@as(f32, 0.0625));
         ints(&a, &.{ g.qsa.idw, 1 });
         if (pg.pt != 0) a.add(pg);
-        try go(if (g.kv8) g.f.fused_kv8 else if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+        try go(if (g.kv8) (if (g.kv4v) g.f.fused_k8v4 else g.f.fused_kv8) else if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
     }
 
     pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
