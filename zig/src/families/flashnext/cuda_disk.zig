@@ -203,7 +203,8 @@ pub fn Kept(comptime F: type) type {
         /// own directory under the root, so a state kept without a ring is never read as one with it.
         pub fn facts(target: *anyopaque) [3]u64 {
             const c = of(target);
-            return .{ @intFromBool(c.head != null), @intFromBool(c.engine.kv8), @intFromBool(ringOf(c) != null) };
+            const kv_mode: u64 = if (!c.engine.kv8) 0 else if (@import("cuda_heads.zig").kv4v_active) 2 else 1;
+            return .{ @intFromBool(c.head != null), kv_mode, @intFromBool(ringOf(c) != null) };
         }
 
         /// The longest state this server keeps (--context): its disk staging permit widens to one whole state at it,
