@@ -65,11 +65,26 @@ In `zig/kernels/cuda/flashnext_attn.cu`, `k16v8` was originally routed through t
 | `fn_attn_chunks_k16v8` (before) | **167** | **3** | 32 extra regs for `raw_k` + `raw_k2` |
 | `fn_attn_chunks_k16v8` (**after**) | **128** | **4** | `bf16` keys staged directly via `cp.async` |
 | `fn_attn_fused` (`bf16` prefill) | 121 | 4 | `cp.async` directly to smem |
-| `fn_attn_fused_k16v8` (prefill) | **167** | **3** | `oo[8][4]` + `raw_v[4]` keeps regs > 128 |
+| `fn_attn_fused_k16v8` (before) | **167** | **3** | `oo[8][4]` + `raw_v[4]` keeps regs > 128 |
+| `fn_attn_fused_k16v8` (**after**) | **128** | **4** | `load_widen_v_k16` removes `raw_v[4]` live range (0 spills) |
 
-### Implemented Fix (`flashnext_attn.cu`)
-- Replaced `raw_k[4]` + `raw_k2[4]` register staging for `K16` with `load_k16` using `qmm_frag::cp16z` directly into `tiles_kv` (bit-identical, no cache format change).
-- Reduced `fn_attn_chunks_k16v8` from **167 → 128 registers** (restoring 4 blocks/SM occupancy).
+### Implemented Fixes
+1. **`flashnext_attn.cu` (decode & prefill `k16v8`):**
+   - Replaced `raw_k[4]` + `raw_k2[4]` register staging for `K16` with `load_k16` using `qmm_frag::cp16z` directly into `tiles_kv` (`fn_attn_chunks_k16v8`: **167 → 128 regs**, 4 blocks/SM).
+   - Added `load_widen_v_k16` for `FUSE && K16` so `raw_v[4]`/`raw_sv[4]` are not held live across `oo[8][4]` (`fn_attn_fused_k16v8`: **167 → 128 regs**, 0 spills, 4 blocks/SM).
+2. **`cuda_batch_hc.zig` (HC decode fusion):**
+   - Lowered `hc.fuses()` threshold from `n >= 64` to `n >= 1`, fusing `hcWriteback` + `hcNormalize` during decode (saving 80 kernel launches and 80 `s.h` global memory round-trips per step).
+3. **`qmmf.zig` (HC prefill `prompt_k32` tile):**
+   - Added `(w.n == 8192 and w.k == 256)` to `promptEligible()` so Qwen4-35B's 80 HC `up` projections use the 128×128 `prompt_k32` kernel on `sm_121` instead of falling back to 64×64.
+
+### Post-Optimization Live Benchmark (`:8005`, `--kv-cache k16v8 --indexer-top-k 8192 --parallel 4`)
+
+| Workload | Before | After | Delta |
+|---|---:|---:|---:|
+| 1-lane short (~100–112 tok) | 52.8 tok/s (TTFT 0.122 s) | **59.7 tok/s** (TTFT 0.103 s) | **+13.1% decode** |
+| 2-lane concurrent | 44.8 + 42.5 tok/s (~85.7 agg) | **45.0 + 46.2 tok/s (~86.5 agg)** | +0.9% agg |
+| ~4K prefill (3,957 tok) | 3,929 tok/s (48.2 dec) | **4,068 tok/s** (**49.4 dec**) | +3.5% prefill / +2.5% dec |
+| Long context decode (19K / 39K tok) | 50.4 (12K) / 43.5 (24K) tok/s | **52.6 (19K) / 48.8 (39K) tok/s** | **+12.2% at long ctx** |
 
 ### Remaining `k16v8` Structural Bottlenecks
 1. **Misaligned `KC` stride (`KS16 = 528` bytes) + `KC` read during V pass:** `528 = 4 × 128 + 16` is not 128-byte aligned, so odd slots straddle 5 cache lines instead of 4. Worse, `ev` (the V scale) lives at `KC + 516`, so `pass == 1` (V load) pulls an extra 128-byte cache line from `KC` just for 4 bytes of V scale.
