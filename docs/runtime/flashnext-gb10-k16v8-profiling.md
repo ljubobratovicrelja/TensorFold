@@ -104,8 +104,11 @@ Matching hardware (NVIDIA GB10 / `sm_121`, 128 GB unified memory, ~273 GB/s) and
 | **TensorFold** (current, `k16v8`, MTP=1) | **52.8 tok/s** | **85.7 tok/s** (2 lanes) | Competitive with stock vLLM 1-lane, but ~60% of step time is spent in non-MoE dense/HC/head kernels |
 
 ### Key Conclusion from Reference Comparison
-- **Speculative decoding is not the missing piece.** Higher single-stream numbers in SGLang often come from DFlash2 on high-acceptance domains, which degrades under 3–4 concurrent lanes; MTP=1 is the right choice for multi-lane aggregation.
-- **The real gap is per-step kernel efficiency outside attention and MoE:** in TensorFold's 31.5 ms decode step, `full_attn` is only **1.47 ms (4.7%)** even at 16K context, and MoE `mlp` is **6.61 ms (21.0%)**. The remaining **~72%** of decode time is in `qkv` (27.2%), `conv_attn_in` + `conv_mlp_in` (19.1%), `head` (13.5%), and `attn_proj` (11.9%).
+- **Without DFlash2 (MTP=1):** TensorFold (**59.7 tok/s** 1-lane, **134.0 tok/s** 4-lane) is faster than vLLM (48.1 tok/s) and within ~2 tok/s of SGLang (61.9 tok/s) on this exact `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint.
+- **With DFlash2 (`qwen4-35b-dflash2`, `block_size=8`):** Side-by-side testing against `lmsysorg/sglang:qwen4` on this exact GB10 uncovered two bugs in TensorFold's DFlash2 path:
+  1. `cuda_drafter2.zig` `measure()` timed a 2048-token cold re-fuse (`195.74 ms`) instead of steady-state incremental decode (`16.59 ms`), causing the depth planner to clip drafts (`68.4 → 80.3 tok/s` Math).
+  2. `cuda_tap_ring.zig` defaulted to `TapSource.mean4` instead of `TapSource.readout` (`s.mixed`, matching SGLang's `attn_boundary.prepare` at `l + 1`), costing ~25% acceptance length.
+  - After fixing both (plus CUDA-graphing `draft2` in `cuda_draft2_fwd.zig`), TensorFold matches or beats SGLang's acceptance length on every prompt (**115.8 tok/s** Math-think vs. SGLang **121.9 tok/s**; **100.3 tok/s** Math no-think vs. **110.5 tok/s**; **71.0 tok/s** Code vs. **83.1 tok/s**; **45.2 tok/s** Prose vs. **50.4 tok/s**), with per-round latency within ~3–5 ms (`51.4 ms` vs. `46.3–49.0 ms`).
 
 ---
 

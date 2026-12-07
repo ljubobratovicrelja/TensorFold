@@ -114,8 +114,8 @@ pub const TapSource = enum {
     /// `fc` was trained against.
     mean4,
 
-    /// One flip, here. `mean4` because it is the tensor the checkpoint was trained on.
-    pub const default: TapSource = .mean4;
+    /// One flip, here. `readout` matches SGLang's qwen4_exp.py `_prepare_attn_stage` (`attn_boundary.prepare`).
+    pub const default: TapSource = .readout;
 };
 
 /// Where the ring's rows come from in a batched pass, named once so the choice above reaches it.
