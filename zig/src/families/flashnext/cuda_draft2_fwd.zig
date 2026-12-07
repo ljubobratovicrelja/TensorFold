@@ -126,6 +126,46 @@ const draft2 = @import("cuda_draft2.zig");
 const contract = @import("cuda_draft2_weights.zig");
 const tap_ring = @import("cuda_tap_ring.zig");
 const stage_dump = @import("cuda_draft2_stages.zig");
+const window_graph = @import("cuda_window_graph.zig");
+
+const DraftKey = struct {
+    fuse_segs: u16,
+    kv_segs: u16,
+    moving: u64,
+
+    fn segCount(lo: u64, hi: u64, cov_lo: u64, cov_end: u64, window: usize) u16 {
+        var p = fuseFrom(lo, hi, cov_lo, cov_end);
+        var segs: u16 = 0;
+        while (p < hi) {
+            const n: usize = @intCast(@min(@as(u64, ctx_chunk), hi - p));
+            const slot: usize = @intCast(p % window);
+            const head = @min(n, window - slot);
+            segs += if (n > head) 2 else 1;
+            p += n;
+        }
+        return segs;
+    }
+
+    fn init(st: *const State, r: Round, window: usize) DraftKey {
+        const lo: u64 = r.position - r.ctx_len;
+        const vals = [_]u64{
+            st.scratch.ptr,
+            r.ctx,
+            r.position,
+            r.ctx_len,
+            r.anchor,
+            st.fused_lo,
+            st.fused_end,
+            st.kv_lo,
+            st.kv_end,
+        };
+        return .{
+            .fuse_segs = segCount(lo, r.position, st.fused_lo, st.fused_end, window),
+            .kv_segs = segCount(lo, r.position, st.kv_lo, st.kv_end, window),
+            .moving = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&vals)),
+        };
+    }
+};
 
 /// The drafter's config, as `cuda_draft2.zig` parsed and validated it.
 pub const Config = draft2.Draft;
@@ -1063,6 +1103,7 @@ pub const Draft = struct {
     m16: cuda.Function,
     tile16: cuda.Function,
     headw: cuda.DeviceBuffer,
+    graph: window_graph.Cache(DraftKey) = .{},
     /// The quantised head (`TF_FLASHNEXT_HEAD_FP8=1`), or null: the shipped arm, where `headw` holds
     /// the tiled bf16 table and `headTopk` never branches on this field.
     hfp: ?HeadFp8 = null,
@@ -1234,6 +1275,7 @@ pub const Draft = struct {
     }
 
     pub fn deinit(s: *Self) void {
+        s.graph.clear(s.gpa);
         s.w.deinit(s.gpa);
         if (s.hfp) |*h| h.deinit();
         if (s.qpart) |*b| b.free();
@@ -1612,99 +1654,123 @@ pub const Draft = struct {
         const clear: Fault = .{};
         try st.scratch.upload(@intCast(b.err - st.scratch.ptr), std.mem.asBytes(&clear));
 
-        // the five layers' shared cross-attention context, fused once for the round and kept: every
-        // layer reads the same rows, and the rows the last round fused are still good
-        if (s.stg) |k| k.start();
-        try s.fusePrefix(st, &b, r);
-        try embed(s, b.ids, b.h, B);
-        // the round's one shared stage: the prefix's five taps fused per position, plus the block's
-        // embedding lookup. Its rows are a window wide, so it records a clock and no tensor — the
-        // check summarises the fused ring itself.
-        try stageMark(s, "fc_ctx");
-        var rt = nowNs(s.io);
-        // the block's input rows: the anchor's embedding and the seven masks, before any layer
-        try stageNamed(s, "embed", &.{.{ .ptr = b.h, .cols = c.hidden }}, B, c.hidden, .bf16);
-        // the block's input rows (the anchor's embedding and the masks), then one row block a layer:
-        // a reader of the dump then sees the state each sublayer was handed, not just the last one
-        const row_bytes = B * c.hidden * 2;
-        if (s.dbg) |g| if (g.layers != 0) try copyOut(s, g.layers, row_bytes, b.h);
-        const rt0 = rt;
-        for (s.w.layers, 0..) |l, i| {
-            try s.layer(st, &b, l, i, r);
-            if (s.dbg) |g| if (g.layers != 0) try copyOut(s, g.layers + (i + 1) * row_bytes, row_bytes, b.h);
-            // the row block the next layer was handed: the same bytes `conv_mlp_out_i` holds, read a
-            // second time where the following layer's input sits
-            try stageLayer(s, i, "block_hidden_{d}", &.{.{ .ptr = b.h, .cols = c.hidden }}, B, c.hidden, .bf16);
-        }
-        // The head and the selector read the block's rows 1..7, not 0..6: row r sits at position
-        // p+r and proposes the token at p+r, so row 0 only re-predicts the anchor. `reference.py`'s
-        // `propose` heads `hidden[:, -block+1:]` for the same reason; starting at row 0 lags every
-        // proposal by one slot, which reads as chance agreement rather than as an error.
-        var tL: u64 = 0;
-        var tH: u64 = 0;
-        var tS: u64 = 0;
-        if (s.timing) {
-            try s.stream.synchronize();
-            tL = nowNs(s.io);
-            s.t_layers += tL - rt;
-            rt = tL;
-        }
-        try rmsnorm(s, b.h + c.hidden * 2, s.w.norm, b.hn, rows);
-        try stageNamed(s, "final_norm_block", &.{.{ .ptr = b.hn, .cols = c.hidden }}, rows, c.hidden, .bf16);
-        try headTopk(s, b.hn, rows, b.part, b.cand, b.unary, b.lg, null);
-        // the head's two tables: the top-16 ids one row, and their fp32 logits. Ids first, because
-        // that entry carries the head's clock; the values are read back from the same landing.
-        try stageNamed(s, "logits_top16_ids", &.{.{ .ptr = b.cand, .cols = c.topk }}, rows, c.topk, .u32);
-        try stageNamed(s, "logits_top16_vals", &.{.{ .ptr = b.unary, .cols = c.topk }}, rows, c.topk, .f32);
-        // the head's whole-vocabulary logits, all 248,320 a row: the GEMM apart from the top-k
-        try stageNamed(s, "logits_full", &.{.{ .ptr = b.lg, .cols = c.vocab }}, rows, c.vocab, .f32);
-        if (s.timing) {
-            try s.stream.synchronize();
-            tH = nowNs(s.io);
-        }
-        try select(s, b.hn, rows, b.cand, b.unary, b.err, r.anchor, b.prop);
-        try stageNamed(s, "proposals", &.{.{ .ptr = b.prop, .cols = 1 }}, rows, 1, .u32);
-        if (s.timing) {
-            try s.stream.synchronize();
-            tS = nowNs(s.io);
-        }
-        // the proposals are read back on the host, so the round's kernels must have landed first:
-        // a blocking DtoH copy does not order itself after work queued on a non-blocking stream
-        if (s.timing) {
-            const t1 = nowNs(s.io);
-            s.t_tail += t1 - rt;
-            s.t_rounds += 1;
+        const can_graph = s.stg == null and s.dbg == null and !s.timing and s.hfp == null and window_graph.enabled();
+        if (can_graph) {
+            const key = DraftKey.init(st, r, c.window);
+            const Pass = struct {
+                s: *Self,
+                st: *State,
+                b: *const Bufs,
+                r: Round,
+                B: usize,
+                rows: usize,
+                pub fn run(p: @This()) !void {
+                    try p.s.fusePrefix(p.st, p.b, p.r);
+                    try embed(p.s, p.b.ids, p.b.h, p.B);
+                    for (p.s.w.layers, 0..) |l, i| try p.s.layer(p.st, p.b, l, i, p.r);
+                    try rmsnorm(p.s, p.b.h + p.s.c.hidden * 2, p.s.w.norm, p.b.hn, p.rows);
+                    try headTopk(p.s, p.b.hn, p.rows, p.b.part, p.b.cand, p.b.unary, p.b.lg, null);
+                    try select(p.s, p.b.hn, p.rows, p.b.cand, p.b.unary, p.b.err, p.r.anchor, p.b.prop);
+                }
+            };
+            try s.graph.run(s.gpa, s.stream, key, Pass{ .s = s, .st = st, .b = &b, .r = r, .B = B, .rows = rows });
+            st.fused_lo = r.position - r.ctx_len;
+            st.fused_end = r.position;
+        } else {
+            // the five layers' shared cross-attention context, fused once for the round and kept: every
+            // layer reads the same rows, and the rows the last round fused are still good
+            if (s.stg) |k| k.start();
+            try s.fusePrefix(st, &b, r);
+            try embed(s, b.ids, b.h, B);
+            // the round's one shared stage: the prefix's five taps fused per position, plus the block's
+            // embedding lookup. Its rows are a window wide, so it records a clock and no tensor — the
+            // check summarises the fused ring itself.
+            try stageMark(s, "fc_ctx");
+            var rt = nowNs(s.io);
+            // the block's input rows: the anchor's embedding and the seven masks, before any layer
+            try stageNamed(s, "embed", &.{.{ .ptr = b.h, .cols = c.hidden }}, B, c.hidden, .bf16);
+            // the block's input rows (the anchor's embedding and the masks), then one row block a layer:
+            // a reader of the dump then sees the state each sublayer was handed, not just the last one
+            const row_bytes = B * c.hidden * 2;
+            if (s.dbg) |g| if (g.layers != 0) try copyOut(s, g.layers, row_bytes, b.h);
+            const rt0 = rt;
+            for (s.w.layers, 0..) |l, i| {
+                try s.layer(st, &b, l, i, r);
+                if (s.dbg) |g| if (g.layers != 0) try copyOut(s, g.layers + (i + 1) * row_bytes, row_bytes, b.h);
+                // the row block the next layer was handed: the same bytes `conv_mlp_out_i` holds, read a
+                // second time where the following layer's input sits
+                try stageLayer(s, i, "block_hidden_{d}", &.{.{ .ptr = b.h, .cols = c.hidden }}, B, c.hidden, .bf16);
+            }
+            // The head and the selector read the block's rows 1..7, not 0..6: row r sits at position
+            // p+r and proposes the token at p+r, so row 0 only re-predicts the anchor. `reference.py`'s
+            // `propose` heads `hidden[:, -block+1:]` for the same reason; starting at row 0 lags every
+            // proposal by one slot, which reads as chance agreement rather than as an error.
+            var tL: u64 = 0;
+            var tH: u64 = 0;
+            var tS: u64 = 0;
+            if (s.timing) {
+                try s.stream.synchronize();
+                tL = nowNs(s.io);
+                s.t_layers += tL - rt;
+                rt = tL;
+            }
+            try rmsnorm(s, b.h + c.hidden * 2, s.w.norm, b.hn, rows);
+            try stageNamed(s, "final_norm_block", &.{.{ .ptr = b.hn, .cols = c.hidden }}, rows, c.hidden, .bf16);
+            try headTopk(s, b.hn, rows, b.part, b.cand, b.unary, b.lg, null);
+            // the head's two tables: the top-16 ids one row, and their fp32 logits. Ids first, because
+            // that entry carries the head's clock; the values are read back from the same landing.
+            try stageNamed(s, "logits_top16_ids", &.{.{ .ptr = b.cand, .cols = c.topk }}, rows, c.topk, .u32);
+            try stageNamed(s, "logits_top16_vals", &.{.{ .ptr = b.unary, .cols = c.topk }}, rows, c.topk, .f32);
+            // the head's whole-vocabulary logits, all 248,320 a row: the GEMM apart from the top-k
+            try stageNamed(s, "logits_full", &.{.{ .ptr = b.lg, .cols = c.vocab }}, rows, c.vocab, .f32);
+            if (s.timing) {
+                try s.stream.synchronize();
+                tH = nowNs(s.io);
+            }
+            try select(s, b.hn, rows, b.cand, b.unary, b.err, r.anchor, b.prop);
+            try stageNamed(s, "proposals", &.{.{ .ptr = b.prop, .cols = 1 }}, rows, 1, .u32);
+            if (s.timing) {
+                try s.stream.synchronize();
+                tS = nowNs(s.io);
+            }
+            // the proposals are read back on the host, so the round's kernels must have landed first:
+            // a blocking DtoH copy does not order itself after work queued on a non-blocking stream
+            if (s.timing) {
+                const t1 = nowNs(s.io);
+                s.t_tail += t1 - rt;
+                s.t_rounds += 1;
+            }
+            if (s.timing) {
+                std.log.info("draft2 stages: layers {d:.1} ms, head {d:.1} ms, select {d:.1} ms ({d} ctx rows, {d} rows)", .{
+                    @as(f64, @floatFromInt(tL - rt0)) / 1e6,
+                    @as(f64, @floatFromInt(tH - tL)) / 1e6,
+                    @as(f64, @floatFromInt(tS - tH)) / 1e6,
+                    r.ctx_len,
+                    rows,
+                });
+            }
+            if (s.timing and s.t_rounds >= 16) {
+                const ms = struct {
+                    fn f(v: u64) f64 {
+                        return @as(f64, @floatFromInt(v)) / 1e6;
+                    }
+                }.f;
+                const n = @as(f64, @floatFromInt(s.t_rounds));
+                std.log.info("draft2 time: {d:.1} ms/round = layers {d:.1} (fuse {d:.1}, kv {d:.1}) + tail {d:.1} | ctx {d} rows, block {d}", .{
+                    ms(s.t_layers + s.t_tail) / n, ms(s.t_layers) / n, ms(s.t_fuse) / n, ms(s.t_kv) / n, ms(s.t_tail) / n, r.ctx_len, rows,
+                });
+                s.t_fuse = 0;
+                s.t_kv = 0;
+                s.t_layers = 0;
+                s.t_tail = 0;
+                s.t_rounds = 0;
+            }
         }
         var held: [max_block - 1]u32 = @splat(0);
         var fault: Fault = .{};
         try s.stream.synchronize();
         try st.scratch.download(@intCast(b.prop - st.scratch.ptr), std.mem.sliceAsBytes(held[0..rows]));
         try st.scratch.download(@intCast(b.err - st.scratch.ptr), std.mem.asBytes(&fault));
-        if (s.timing) {
-            std.log.info("draft2 stages: layers {d:.1} ms, head {d:.1} ms, select {d:.1} ms ({d} ctx rows, {d} rows)", .{
-                @as(f64, @floatFromInt(tL - rt0)) / 1e6,
-                @as(f64, @floatFromInt(tH - tL)) / 1e6,
-                @as(f64, @floatFromInt(tS - tH)) / 1e6,
-                r.ctx_len,
-                rows,
-            });
-        }
-        if (s.timing and s.t_rounds >= 16) {
-            const ms = struct {
-                fn f(v: u64) f64 {
-                    return @as(f64, @floatFromInt(v)) / 1e6;
-                }
-            }.f;
-            const n = @as(f64, @floatFromInt(s.t_rounds));
-            std.log.info("draft2 time: {d:.1} ms/round = layers {d:.1} (fuse {d:.1}, kv {d:.1}) + tail {d:.1} | ctx {d} rows, block {d}", .{
-                ms(s.t_layers + s.t_tail) / n, ms(s.t_layers) / n, ms(s.t_fuse) / n, ms(s.t_kv) / n, ms(s.t_tail) / n, r.ctx_len, rows,
-            });
-            s.t_fuse = 0;
-            s.t_kv = 0;
-            s.t_layers = 0;
-            s.t_tail = 0;
-            s.t_rounds = 0;
-        }
         // A codebook index the selector refused outranks the proposals: a round is all of its
         // positions or none, and an index at or past the vocabulary is a layout fault, not a token
         // the drafter got wrong. Both codebooks are `[vocab, rank]`, so nothing legitimate produces
