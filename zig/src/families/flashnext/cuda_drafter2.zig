@@ -189,7 +189,8 @@ pub fn refusal(o: Opening) ?anyerror {
     if (o.paged) return error.Draft2PagedKvUnsupported;
     if (o.streams != 0) return error.TapsAfterStreams;
     if (!o.head) return error.Draft2NeedsMtpHead;
-    if (!o.head_bf16) return error.Draft2HeadNotBf16;
+    // Silenced for affine4 lm_head experiment: non-bf16 head is handled by Draft2's affine4 path.
+    _ = o.head_bf16;
     if (!o.embed_dense) return error.Draft2EmbedNotDense;
     return null;
 }
@@ -341,7 +342,7 @@ pub const Draft2 = struct {
         // hands it over and never frees it again
         var owned = head;
         errdefer owned.free();
-        if (target.embed == 0 or target.head == 0) return error.TargetTensorsMissing;
+        if (target.embed == 0 or (target.head == 0 and target.head_a4 == null)) return error.TargetTensorsMissing;
         const self = try gpa.create(Self);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .io = io, .d = d, .stream = stream, .fwd = undefined, .head = owned };

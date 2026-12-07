@@ -185,3 +185,82 @@ extern "C" __global__ void __launch_bounds__(32) tf_fxd2_rescore_top(
         ID[(size_t)row * (size_t)topk + (size_t)j] = (unsigned)(key & 0xFFFFFFFFu);
     }
 }
+
+extern "C" __global__ void __launch_bounds__(32) tf_fxd2_group32_sums(
+        const __nv_bfloat16* __restrict__ X,
+        float* __restrict__ XS,
+        int rows,
+        int K) {
+    const int row = blockIdx.x;
+    const int g = blockIdx.y;
+    if (row >= rows) return;
+    const int groups = K >> 5;
+    float v = __bfloat162float(X[(size_t)row * (size_t)K + (size_t)g * 32 + threadIdx.x]);
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    if (threadIdx.x == 0) XS[(size_t)row * (size_t)groups + g] = v;
+}
+
+struct Fxd2Cand {
+    float v;
+    int id;
+};
+
+__device__ __forceinline__ void fxd2_insert(Fxd2Cand* top, int n, float v, int id) {
+    if (!(v > top[n - 1].v)) return;
+    int at = n - 1;
+    while (at > 0 && v > top[at - 1].v) {
+        top[at] = top[at - 1];
+        at--;
+    }
+    top[at].v = v;
+    top[at].id = id;
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_fxd2_topbf16(
+        const __nv_bfloat16* __restrict__ X,
+        Fxd2Cand* __restrict__ PARTIAL,
+        int V,
+        int topk,
+        int rows,
+        int tile) {
+    extern __shared__ unsigned long long fxd2_shm_raw[];
+    Fxd2Cand* per = reinterpret_cast<Fxd2Cand*>(fxd2_shm_raw);
+    Fxd2Cand* all = per + (size_t)blockDim.x * topk;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+    const int first = blockIdx.x * tile, last = min(V, first + tile);
+    for (int r = 0; r < rows; r++) {
+        const __nv_bfloat16* x = X + (size_t)r * (size_t)V;
+        Fxd2Cand mine[16];
+        for (int i = 0; i < topk; i++) {
+            mine[i].v = -INFINITY;
+            mine[i].id = 0;
+        }
+        for (int v = first + warp * 32 + lane; v < last; v += warps * 32) fxd2_insert(mine, topk, __bfloat162float(x[v]), v);
+        for (int i = 0; i < topk; i++) per[(size_t)threadIdx.x * topk + i] = mine[i];
+        __syncthreads();
+        if (lane == 0) {
+            Fxd2Cand w[16];
+            for (int i = 0; i < topk; i++) {
+                w[i].v = -INFINITY;
+                w[i].id = 0;
+            }
+            for (int t = 0; t < 32 * topk; t++) {
+                const Fxd2Cand c = per[(size_t)warp * 32 * topk + t];
+                fxd2_insert(w, topk, c.v, c.id);
+            }
+            for (int i = 0; i < topk; i++) all[warp * topk + i] = w[i];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            Fxd2Cand out[16];
+            for (int i = 0; i < topk; i++) {
+                out[i].v = -INFINITY;
+                out[i].id = 0;
+            }
+            for (int i = 0; i < warps * topk; i++) fxd2_insert(out, topk, all[i].v, all[i].id);
+            Fxd2Cand* dst = PARTIAL + ((size_t)blockIdx.x * rows + r) * topk;
+            for (int i = 0; i < topk; i++) dst[i] = out[i];
+        }
+        __syncthreads();
+    }
+}

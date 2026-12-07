@@ -81,7 +81,8 @@ pub fn Opener(comptime F: type) type {
             const declared = try draft2.read(gpa, io, dir, cfg);
             if (d2.tapsRefusal(declared.taps[0..declared.n_taps], e.n_layers)) |why| return why;
 
-            const head = try check.detile(gpa, io, e.driver, head_q.w.ptr, cfg.vocab, cfg.hidden);
+            const is_a4 = head_q.native == null;
+            const head = if (is_a4) try @import("cuda").DeviceBuffer.alloc(e.driver, 0) else try check.detile(gpa, io, e.driver, head_q.w.ptr, cfg.vocab, cfg.hidden);
             // the detiled table's ownership passes to the drafter: every failure from here frees it
             const want: ?d2.Precision = if (precision) |q| switch (q) {
                 .bf16 => .bf16,
@@ -89,7 +90,8 @@ pub fn Opener(comptime F: type) type {
             } else null;
             const dr = try d2.Draft2.init(gpa, io, e.driver, e.stream.*, dir, cfg, .{
                 .embed = e.table.w.ptr,
-                .head = head.ptr,
+                .head = if (is_a4) 0 else head.ptr,
+                .head_a4 = if (is_a4) .{ .w = head_q.w.ptr, .s = head_q.s.ptr, .b = head_q.b.ptr } else null,
                 // TF_FLASHNEXT_HEAD_FP8=1 (and only "1") ranks through the quantised table named here;
                 // unset is the shipped bf16 head, byte for byte, and the drafter refuses a directory
                 // that arrives without the flag rather than choosing for the caller
