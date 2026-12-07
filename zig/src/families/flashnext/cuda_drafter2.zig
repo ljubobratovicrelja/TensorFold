@@ -811,25 +811,36 @@ pub const Draft2 = struct {
     /// clock opens after the queue has drained and closes after the stream has run the work, so the
     /// bracket holds the work and not the enqueue (`cuda_window_costs.zig`'s reason).
     fn timed(self: *Self, group: []const *fwd.State, rounds: []const fwd.Round, outs: []const []u32, batched: bool) !f64 {
-        for (0..hold_warm) |_| try once(self, group, rounds, outs, batched);
+        var rs: [hold_group]fwd.Round = undefined;
+        for (rounds, 0..) |r, i| rs[i] = r;
+        const rslice = rs[0..rounds.len];
+        for (group) |st| {
+            st.end = 0;
+            st.fused_lo = 0;
+            st.fused_end = 0;
+            st.kv_lo = 0;
+            st.kv_end = 0;
+        }
+        for (0..hold_warm) |_| {
+            try once(self, group, rslice, outs, batched);
+            for (rslice) |*r| r.position += depth;
+        }
         var quickest: f64 = std.math.inf(f64);
         for (0..hold_reps) |_| {
             try self.stream.synchronize();
             const t0 = std.Io.Clock.awake.now(self.io);
-            try once(self, group, rounds, outs, batched);
+            try once(self, group, rslice, outs, batched);
             try self.stream.synchronize();
             const ns: f64 = @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds());
             quickest = @min(quickest, ns / 1e6);
+            for (rslice) |*r| r.position += depth;
         }
         return quickest;
     }
 
     /// One pass as the served round runs it: `draftBatch` over the group is the batched arm, `group.len`
-    /// separate `draft` calls is the arm `TF_FLASHNEXT_DRAFT_BATCH` does not run. The block-end watermark
-    /// is cleared per pass, as the lone measurement always has, so a repeat at the same position is not
-    /// read as a position drop.
+    /// separate `draft` calls is the arm `TF_FLASHNEXT_DRAFT_BATCH` does not run.
     fn once(self: *Self, group: []const *fwd.State, rounds: []const fwd.Round, outs: []const []u32, batched: bool) !void {
-        for (group) |st| st.end = 0;
         if (batched) return self.fwd.draftBatch(group, rounds, outs);
         for (group, rounds, outs) |st, r, o| try self.fwd.draft(st, r, o);
     }
