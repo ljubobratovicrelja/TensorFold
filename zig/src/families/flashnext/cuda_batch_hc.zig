@@ -22,7 +22,7 @@ pub fn on() bool {
 /// read-out share one fused launch only at the served geometry's row width, so the check is that width itself
 /// rather than a second copy of the number.
 pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-    return n >= 64 and (hc_w.down.native != null or hc_w.fp8 != null) and std.meta.eql(keep, parts.HcKeep{}) and
+    return n >= 1 and (hc_w.down.native != null or hc_w.fp8 != null) and std.meta.eql(keep, parts.HcKeep{}) and
         dims == wt.dims and streams == wt.streams and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
 }
 

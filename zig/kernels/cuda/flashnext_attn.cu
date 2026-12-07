@@ -488,8 +488,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
     // KV8: a thread's four 16-code items a tile and pass (blockDim 128: a tile is TK x HD / 16 items), their codes and
     // the row's scale held in registers: the next tile's codes are read while this tile's scores are taken. An absent
     // key is zero codes, scale 0. K16 stages bf16 keys directly via cp.async (no key staging registers).
-    uint4 raw_k[K16 ? 1 : 4], raw_v[4];
-    float raw_sk[K16 ? 1 : 4], raw_sv[4];
+    uint4 raw_k[K16 ? 1 : 4], raw_v[(FUSE && K16) ? 1 : 4];
+    float raw_sk[K16 ? 1 : 4], raw_sv[(FUSE && K16) ? 1 : 4];
     auto load_k16 = [&](int ids_buf) {
         const unsigned char* kc = reinterpret_cast<const unsigned char*>(KC);
         constexpr int KS16 = HD * 2 + 16;
@@ -570,6 +570,27 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             }
         }
     };
+    // fused K16: load and widen values directly into tiles_kv without holding raw_v live across scores/oo
+    auto load_widen_v_k16 = [&](int slot_buf) {
+        const unsigned char* kc = reinterpret_cast<const unsigned char*>(KC);
+        const unsigned char* vc = reinterpret_cast<const unsigned char*>(VC);
+        constexpr int KS16 = HD * 2 + 16;
+#pragma unroll
+        for (int i = 0; i < TK * (HD / 16) / 128; ++i) {
+            const int e = threadIdx.x + i * 128, k = e / (HD / 16), cc16 = e % (HD / 16);
+            const int key = key_ids[slot_buf][k];
+            uint4 w = make_uint4(0u, 0u, 0u, 0u);
+            float sc = 0.0f;
+            if (key >= 0) {
+                const long long slot = static_cast<long long>(key) * HK + hk;
+                const unsigned char* krow = kc + slot * KS16;
+                w = *reinterpret_cast<const uint4*>(vc + slot * HD + 16 * cc16);
+                sc = *reinterpret_cast<const float*>(krow + HD * 2 + 4);
+            }
+            *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16]) = kv8_widen8(w.x, w.y, sc);
+            *reinterpret_cast<uint4*>(&tiles_kv[k][16 * cc16 + 8]) = kv8_widen8(w.z, w.w, sc);
+        }
+    };
     // a tile's key ids (-1 past the context)
     auto id_of = [&](int tile_t0, int k) {
         const int ki = start + tile_t0 + k;
@@ -586,7 +607,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         if (threadIdx.x < TK) key_ids[0][threadIdx.x] = id_of(0, threadIdx.x);
         __syncthreads();
         if constexpr (!K16) fetch_kv8(0, 0);
-        fetch_kv8(0, 1);
+        if constexpr (!(FUSE && K16)) fetch_kv8(0, 1);
         if constexpr (!K16) qmm_frag::commit();            // the group holding the queries' copies (K16 commits in load_k16)
     }
     for (int t0 = 0, it = 0; t0 < tiles; t0 += TK, ++it) {
@@ -639,7 +660,9 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
         }
         if constexpr (ONE) {                              // every warp has read the keys: the values take their place
             __syncthreads();
-            if constexpr (KV8) {
+            if constexpr (FUSE && K16) {
+                load_widen_v_k16(it & 1);
+            } else if constexpr (KV8) {
                 widen_kv8(1);
                 if (more) fetch_kv8((it & 1) ^ 1, 1);
             } else {
