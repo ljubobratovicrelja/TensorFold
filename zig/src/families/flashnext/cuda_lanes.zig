@@ -319,8 +319,9 @@ pub fn Namespace(comptime Tri: type) type {
                     const done = try self.step(s, l, 0);
                     const to: usize = if (done) ids.len else (l.filled orelse ids.len);
                     if (to > at) {
-                        const f = try featuresFn(ptr, s, taps, at, @intCast(to - at));
-                        try sink.take(sink.ptr, s, f, at);
+                        const from = @max(at, to -| d.ringRows());
+                        const f = try featuresFn(ptr, s, taps, from, @intCast(to - from));
+                        try sink.take(sink.ptr, s, f, from);
                     }
                     at = to;
                     if (done) break;
