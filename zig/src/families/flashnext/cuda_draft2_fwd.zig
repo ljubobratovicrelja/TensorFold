@@ -881,6 +881,12 @@ pub const Layer = struct {
     mlp_conv: u64,
 };
 
+pub const HeadA4 = struct {
+    w: u64,
+    s: u64,
+    b: u64,
+};
+
 /// The target's two tensors the drafter reads but does not ship.
 pub const Target = struct {
     /// The embedding table, `[vocab, hidden]` bf16, row-major: a round's `block` rows start from it.
@@ -893,6 +899,8 @@ pub const Target = struct {
     /// It stays required under `TF_FLASHNEXT_HEAD_FP8=1`: the flag only moves the *rank* onto the
     /// quantised table, and the rescore reads these exact rows for the ids that rank nominated.
     head: u64,
+    /// Optional group-32 affine4 LM head (`e.head_q` in `qmm.pack` layout), used when `head == 0`.
+    head_a4: ?HeadA4 = null,
     /// The quantised head's directory — the artifact `tools/dflash2/quantize/fit_head.py` writes, a
     /// `head.fp8.safetensors` holding `lm_head.weight` (F8_E4M3) and its 128x128 `_scale_inv` — or
     /// null for the bf16 head. This names the path only; the arm is taken when
@@ -1107,6 +1115,14 @@ pub const Draft = struct {
     /// The quantised head (`TF_FLASHNEXT_HEAD_FP8=1`), or null: the shipped arm, where `headw` holds
     /// the tiled bf16 table and `headTopk` never branches on this field.
     hfp: ?HeadFp8 = null,
+    /// Group-32 affine4 LM head shared with the target (`TF_FLASHNEXT_LMHEAD_AFFINE4`), no rescoring.
+    ha4: ?HeadA4 = null,
+    qmm_mod: ?cuda.Module = null,
+    qmm_fn: ?cuda.Function = null,
+    ha4_mod: ?cuda.Module = null,
+    ha4_sums: ?cuda.Function = null,
+    ha4_topbf16: ?cuda.Function = null,
+    head_xs: ?cuda.DeviceBuffer = null,
     /// The batch round's buffers (`TF_FLASHNEXT_DRAFT_BATCH=1`), booked once at `max_batch` blocks so a
     /// batch of any width `S <= max_batch` addresses the same bytes. Null until the first batch.
     batch: ?BatchBufs = null,
@@ -1168,7 +1184,7 @@ pub const Draft = struct {
     /// tensors. Every refusal here is one a load should never survive: a shape this module's
     /// kernels do not fix, or a checkpoint that is not the served drafter's.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, dir: []const u8, cfg: config.Config, target: Target, want: ?Precision) !*Self {
-        if (target.embed == 0 or target.head == 0) return error.TargetTensorsMissing;
+        if (target.embed == 0 or (target.head == 0 and target.head_a4 == null)) return error.TargetTensorsMissing;
         const c = try draft2.read(gpa, io, dir, cfg);
         if (c.n_taps != n_taps) return error.DraftTapCountUnsupported;
         if (c.hidden != hidden) return error.DraftHiddenUnsupported;
@@ -1228,9 +1244,10 @@ pub const Draft = struct {
         // the rescore reads the caller's own rows, so nothing in the new arm addresses `headw`. Its
         // booking is then zero bytes (a `DeviceBuffer` of length 0 holds address 0 and `free` is a
         // no-op), which is also what keeps the 1.27 GB off the device when the caller chose fp8.
-        s.headw = try cuda.DeviceBuffer.alloc(d, if (hfp_dir == null) s.c.vocab * s.c.hidden * 2 else 0);
+        const skip_bf16_head = hfp_dir != null or target.head_a4 != null;
+        s.headw = try cuda.DeviceBuffer.alloc(d, if (!skip_bf16_head) s.c.vocab * s.c.hidden * 2 else 0);
         errdefer s.headw.free();
-        if (hfp_dir == null) {
+        if (!skip_bf16_head) {
             var targs: cuda.Args = .{};
             targs.add(s.target.head);
             targs.add(s.headw.ptr);
@@ -1242,6 +1259,25 @@ pub const Draft = struct {
                 .grid = .{ .x = @intCast(tiles), .y = 1, .z = 1 },
                 .block = .{ .x = 256 },
             }, s.stream, &targs);
+        }
+        if (target.head_a4) |ha4| {
+            if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+            s.ha4 = ha4;
+            var qm = try cuda.Module.load(d, cuda.kernels.qmm);
+            errdefer qm.unload();
+            const qfn = try qm.function("_ZN6tf_qmm10qmm_kernelILi32ELi16ELi64ELi1ELi4ELi4ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii");
+            try qfn.allowDynamicShared(9472);
+            var hm = try cuda.Module.load(d, cuda.kernels.draft2_head_fp8);
+            errdefer hm.unload();
+            const hsums = try hm.function("tf_fxd2_group32_sums");
+            const htop = try hm.function("tf_fxd2_topbf16");
+            const hxs = try cuda.DeviceBuffer.alloc(d, max_batch * (s.c.block - 1) * (s.c.hidden / 32) * 4);
+            s.qmm_mod = qm;
+            s.qmm_fn = qfn;
+            s.ha4_mod = hm;
+            s.ha4_sums = hsums;
+            s.ha4_topbf16 = htop;
+            s.head_xs = hxs;
         }
         s.w = try loadWeights(gpa, io, s, dir);
         errdefer s.w.deinit(gpa);
@@ -1278,6 +1314,9 @@ pub const Draft = struct {
         s.graph.clear(s.gpa);
         s.w.deinit(s.gpa);
         if (s.hfp) |*h| h.deinit();
+        if (s.head_xs) |*b| b.free();
+        if (s.ha4_mod) |*m| m.unload();
+        if (s.qmm_mod) |*m| m.unload();
         if (s.qpart) |*b| b.free();
         if (s.lane) |*l| l.unload();
         // the kernels' own device state (a non-GB10 split's partials) first, then the modules their
@@ -2252,6 +2291,31 @@ fn headTopk(s: *Draft, x: u64, rows: usize, part: u64, ids: u64, val: u64, lg: u
     // quantised table and rescore the survivors in bf16. Null — the shipped arm — falls straight
     // through to the two passes below, which never see this field.
     if (s.hfp) |*h| return headRankFp8(s, h, x, rows, stage orelse h.est, ids, val, lg);
+    if (s.ha4) |ha4| {
+        const tiles = headTiles(c);
+        const threads: u32 = 256;
+        const hxs = s.head_xs.?;
+        try launch(s, s.ha4_sums.?, .{ @intCast(rows), @intCast(c.hidden / 32), 1 }, 32, 0, .{
+            x, hxs.ptr, ci(rows), ci(c.hidden),
+        });
+        const rows_t = (rows + 15) / 16;
+        const cols_t = (c.vocab + 63) / 64;
+        const sweep = @max(@as(usize, 1), @min(rows_t, (12 << 20) / (16 * c.hidden * 2)));
+        const npad = (c.vocab + 127) / 128 * 128;
+        try launch(s, s.qmm_fn.?, .{ @intCast(rows_t * cols_t), 1, 1 }, 128, 9472, .{
+            x, hxs.ptr, ha4.w, ha4.s, ha4.b, lg, @as(u64, 0),
+            ci(rows), ci(c.vocab), ci(c.hidden), @as(c_int, 1), ci(npad), ci(c.hidden), ci(sweep),
+        });
+        const slice_shared: usize = (threads + threads / 32) * c.topk * 8;
+        try launch(s, s.ha4_topbf16.?, .{ @intCast(tiles), 1, 1 }, threads, @intCast(slice_shared), .{
+            lg, part, ci(c.vocab), ci(c.topk), ci(rows), ci(head_tile),
+        });
+        const merge_shared = @as(usize, threads) * c.topk * 8;
+        try launch(s, s.fns.head_merge, .{ @intCast(rows), 1, 1 }, threads, @intCast(merge_shared), .{
+            part, ids, val, ci(tiles), ci(rows), ci(c.topk),
+        });
+        return;
+    }
     const tiles = headTiles(c);
     const threads: u32 = 256;
     // the dot on glm_mm's tensor cores: [rows, H] x [V, H]^T into fp32 logits — one BM=16 block

@@ -196,19 +196,44 @@ pub const Engine = struct {
         e.eos = try ple.eosOf(gpa, io, e.model_dir);
         e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
         errdefer e.mixer.free();
-        const head_tensor = try e.store.tensor("language_model.lm_head.weight");
-        if (head_tensor.dtype == .bf16) {
-            if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
-            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
-        } else {
+        const head_a4_dir: ?[]const u8 = if (std.c.getenv("TF_FLASHNEXT_LMHEAD_AFFINE4")) |p| blk: {
+            const s = std.mem.span(p);
+            break :blk if (s.len > 0) s else null;
+        } else null;
+        if (head_a4_dir) |a4_dir| {
             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
-            var buf: [80]u8 = undefined;
-            const head_w = try join3(gpa, &e.store, &buf, "language_model.lm_head", "");
-            defer gpa.free(head_w.w);
-            defer gpa.free(head_w.s);
-            defer gpa.free(head_w.b);
-            if (head_w.w.len != vocab * (dims / 8) * 4) return error.UnexpectedTensor;
-            e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
+            const w_path = try std.fs.path.join(gpa, &.{ a4_dir, "words.u32" });
+            defer gpa.free(w_path);
+            const s_path = try std.fs.path.join(gpa, &.{ a4_dir, "scales.bf16" });
+            defer gpa.free(s_path);
+            const b_path = try std.fs.path.join(gpa, &.{ a4_dir, "biases.bf16" });
+            defer gpa.free(b_path);
+            const w_bytes = vocab * (dims / 8) * 4;
+            const g_bytes = vocab * (dims / 32) * 2;
+            const hw = try std.Io.Dir.cwd().readFileAlloc(io, w_path, gpa, .limited(w_bytes + 1));
+            defer gpa.free(hw);
+            const hs = try std.Io.Dir.cwd().readFileAlloc(io, s_path, gpa, .limited(g_bytes + 1));
+            defer gpa.free(hs);
+            const hb = try std.Io.Dir.cwd().readFileAlloc(io, b_path, gpa, .limited(g_bytes + 1));
+            defer gpa.free(hb);
+            if (hw.len != w_bytes or hs.len != g_bytes or hb.len != g_bytes) return error.UnexpectedTensor;
+            e.head_q = try uploadQ4(gpa, driver, hw, hs, hb, vocab, dims / 8);
+            std.log.info("flashnext: lm_head affine4 armed from {s}: {d} MiB codes", .{ a4_dir, w_bytes >> 20 });
+        } else {
+            const head_tensor = try e.store.tensor("language_model.lm_head.weight");
+            if (head_tensor.dtype == .bf16) {
+                if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+                e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
+            } else {
+                if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+                var buf: [80]u8 = undefined;
+                const head_w = try join3(gpa, &e.store, &buf, "language_model.lm_head", "");
+                defer gpa.free(head_w.w);
+                defer gpa.free(head_w.s);
+                defer gpa.free(head_w.b);
+                if (head_w.w.len != vocab * (dims / 8) * 4) return error.UnexpectedTensor;
+                e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
+            }
         }
         errdefer e.head_q.free();
         // TF_FLASHNEXT_LMHEAD_FP8=<dir>: rank through an FP8 copy of this same table and rescore the
