@@ -47,6 +47,7 @@ fn nowNs() u64 {
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const batch = @import("cuda_batch_state.zig");
+const mtp = @import("cuda_mtp.zig");
 const tapring = @import("cuda_tap_ring.zig");
 const config = @import("config.zig");
 const fwd = @import("cuda_draft2_fwd.zig");
@@ -384,9 +385,11 @@ pub const Draft2 = struct {
         return self.fwd.c.window;
     }
 
-    /// Rows a stream's tap ring holds (`cuda_tap_ring.zig`): the window, a verify block and a slack.
+    /// Rows a stream's tap ring holds (`cuda_tap_ring.zig`): the window, the widest verify window
+    /// (including copy drafts, up to `mtp.round_rows`) and a slack so a rejected verify window
+    /// cannot overwrite the oldest rows of `[anchor - window, anchor)`.
     pub fn ringRows(self: *const Self) usize {
-        return tapring.rowsFor(self.fwd.c.window, self.fwd.c.block);
+        return tapring.rowsFor(self.fwd.c.window, @max(self.fwd.c.block, mtp.round_rows));
     }
 
     /// Bytes one tap row takes: the drafter's five taps of the target's hidden width, bf16.
@@ -395,7 +398,7 @@ pub const Draft2 = struct {
     }
 
     pub fn ringBytes(self: *const Self) usize {
-        return tapring.bytes(1, self.fwd.c.window, self.fwd.c.block, self.fwd.c.n_taps, fwd.hidden);
+        return tapring.bytes(1, self.fwd.c.window, @max(self.fwd.c.block, mtp.round_rows), self.fwd.c.n_taps, fwd.hidden);
     }
 
     fn ctxBytes(self: *const Self) usize {
