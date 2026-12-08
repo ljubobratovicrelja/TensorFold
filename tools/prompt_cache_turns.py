@@ -4,9 +4,11 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import uuid
 
 
@@ -140,6 +142,7 @@ def main(argv=None) -> int:
     p.add_argument("--step-tokens", type=int, default=0, help="Approximate new tokens appended per turn > 1 (agentic tool output)")
     p.add_argument("--target-tokens", type=int, default=0, help="Keep running turns until prompt_tokens reaches this target")
     p.add_argument("--turns", type=int, default=2, help="Number of turns to run (>= 2) when --target-tokens is 0")
+    p.add_argument("--lanes", type=int, default=1, help="Number of parallel agent lanes to run concurrently")
     p.add_argument("--max-tokens", type=int, default=256, help="Max tokens per turn")
     p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature")
     p.add_argument("--no-stream", action="store_true", help="Disable SSE streaming")
@@ -148,13 +151,40 @@ def main(argv=None) -> int:
     p.add_argument("--timeout", type=float, default=600.0, help="Per-request HTTP timeout in seconds")
     args = p.parse_args(argv)
 
+    if args.lanes < 1:
+        p.error("--lanes must be >= 1")
     if args.turns < 2:
         p.error("--turns must be >= 2")
     if args.target_tokens > 0 and args.step_tokens <= 0:
         p.error("--target-tokens requires --step-tokens > 0")
 
     api_key = os.environ.get(args.api_key_env) if args.api_key_env else None
-    run_id = args.run_id or uuid.uuid4().hex[:12]
+    base_run_id = args.run_id or uuid.uuid4().hex[:12]
+    print_lock = threading.Lock()
+
+    if args.lanes == 1:
+        return run_lane(0, args, api_key, base_run_id, print_lock)
+
+    rc = 0
+    with ThreadPoolExecutor(max_workers=args.lanes) as pool:
+        futs = [
+            pool.submit(run_lane, lane_idx, args, api_key, f"{base_run_id}-L{lane_idx}", print_lock)
+            for lane_idx in range(args.lanes)
+        ]
+        for fut in as_completed(futs):
+            lane_rc = fut.result()
+            if lane_rc != 0 and rc == 0:
+                rc = lane_rc
+    return rc
+
+
+def run_lane(
+    lane_idx: int,
+    args: argparse.Namespace,
+    api_key: str | None,
+    run_id: str,
+    print_lock: threading.Lock,
+) -> int:
 
     first_prompt, next_entry = build_long_context(args.context_tokens, run_id)
     messages = [
@@ -212,6 +242,7 @@ def main(argv=None) -> int:
         decode_tps = completion_tokens / decode_s if completion_tokens else 0.0
 
         row = {
+            "lane": lane_idx,
             "turn": turn,
             "prompt_tokens": prompt_tokens,
             "cached_tokens": cached_tokens,
@@ -225,7 +256,8 @@ def main(argv=None) -> int:
             "reply_preview": res["content"][:120].replace("\n", " "),
         }
         results.append(row)
-        print(json.dumps(row), flush=True)
+        with print_lock:
+            print(json.dumps(row), flush=True)
 
         messages.append({"role": "assistant", "content": res["content"]})
 

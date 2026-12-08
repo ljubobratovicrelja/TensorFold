@@ -57,8 +57,22 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
             if (s.family.vtable.trim) |f| f(s.family.ptr, limit -| s.held -| bytes); // trim unusable spare first
             if (s.spare() < free_) continue;
         }
-        s.remove(others.victim(s, null, prompt, born, bytes, 1) orelse return if (s.keep_others) others.refuse(s, at, bytes) else s.fail(at, error.CacheBorrowed));
+        const victim_idx = others.victim(s, null, prompt, born, bytes, 1) orelse return if (s.keep_others) others.refuse(s, at, bytes) else s.fail(at, error.CacheBorrowed);
+        const victim = s.entries.items[victim_idx];
+        const victim_at = victim.at;
+        const victim_bytes = victim.bytes;
+        s.remove(victim_idx);
         s.counts.evicted += 1;
+        note("evicted {d} tokens ({d} MiB) due to cache overflow ({d}/{d} MiB used, {d}/{d} states, needed {d} MiB for {d} tokens)", .{
+            victim_at,
+            victim_bytes >> 20,
+            s.held >> 20,
+            limit >> 20,
+            s.entries.items.len,
+            slots,
+            bytes >> 20,
+            at,
+        });
     }
     if (bytes > limit or slots == 0) return s.fail(at, error.CachePromised);
     if (s.entries.items.len == 0) if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| bytes);
