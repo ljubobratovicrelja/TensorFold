@@ -599,6 +599,8 @@ pub const Model = struct {
     /// The target head's quantised arm (`TF_FLASHNEXT_LMHEAD_FP8=<dir>`), or null: the shipped path,
     /// where `projectHead` never branches on this field beyond one null check.
     head_fp8: ?*@import("cuda_head_fp8.zig").Head = null,
+    /// The target head's affine-4 + top-64 bf16 rescore arm (`TF_FLASHNEXT_LMHEAD_AFFINE4=<dir>`).
+    head_a4: ?*@import("cuda_head_a4.zig").Head = null,
     ngram: *const ple.Ngram,
     /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
     pocket: ?MoeAdd = null,

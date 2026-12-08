@@ -218,3 +218,39 @@ extern "C" __global__ void __launch_bounds__(256) tf_fxlh_cast(
     const long long stride = (long long)gridDim.x * blockDim.x;
     for (; i < n; i += stride) OUT[i] = __float2bfloat16_rn(LG[i]);
 }
+
+extern "C" __global__ void __launch_bounds__(256) tf_fxlh_rank_tile_bf16(
+        const __nv_bfloat16* __restrict__ LG,
+        unsigned long long* __restrict__ PART,
+        int V,
+        int kcov,
+        int rows,
+        int tile) {
+    extern __shared__ unsigned long long sh[];
+    const int row = blockIdx.y;
+    const int first = blockIdx.x * tile;
+    const int last = min(V, first + tile);
+    const __nv_bfloat16* x = LG + (size_t)row * (size_t)V;
+    for (int i = threadIdx.x; i < tile; i += blockDim.x) {
+        const int id = first + i;
+        sh[i] = (id < last) ? rank_key(__bfloat162float(x[id]), (unsigned)id) : 0xFFFFFFFFFFFFFFFFull;
+    }
+    __syncthreads();
+    bitonic(sh, tile, threadIdx.x, blockDim.x);
+    unsigned long long* dst = PART + ((size_t)blockIdx.x * (size_t)rows + (size_t)row) * (size_t)kcov;
+    for (int i = threadIdx.x; i < kcov; i += blockDim.x) dst[i] = sh[i];
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_fxlh_patch_bf16(
+        __nv_bfloat16* __restrict__ OUT,
+        const unsigned* __restrict__ IDS,
+        const float* __restrict__ RESC,
+        int V,
+        int kcov,
+        int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows or threadIdx.x >= kcov) return;
+    const int j = threadIdx.x;
+    OUT[(size_t)row * (size_t)V + (size_t)IDS[(size_t)row * (size_t)kcov + (size_t)j]] =
+        __float2bfloat16_rn(RESC[(size_t)row * (size_t)kcov + (size_t)j]);
+}
