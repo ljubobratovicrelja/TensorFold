@@ -55,6 +55,8 @@ pub const Config = struct {
     enable_thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
+    /// Optional bridging text injected inside the think block right before </think> when thinking_budget or loop_guard closes it.
+    thinking_budget_message: ?[]const u8 = null,
     /// With thinking on, reply tokens the reasoning may use beyond the request's max_tokens (0: none).
     thinking_reserve: i64 = 0,
     loop_guard: bool = false,
@@ -242,7 +244,11 @@ pub const Server = struct {
             if (!template_images) log.line("warning: --vision: the chat template writes no image placeholder for an image part, so image requests will fail; serve with --chat-template naming a template that has an image path", .{});
         }
         if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
-            const lead = try text.encode(a, "\n", false);
+            const lead_text = if (config.thinking_budget_message) |msg|
+                try std.fmt.allocPrint(a, "\n\n{s}\n", .{msg})
+            else
+                "\n";
+            const lead = try text.encode(a, lead_text, false);
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
             srv.think_close_end = end;
