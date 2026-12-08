@@ -120,6 +120,8 @@ pub const Engine = struct {
     /// bf16 table the rescore gathers from. Null unless the flag names an artifact, and then no
     /// allocation is made and every head call takes the shipped path.
     head_fp8: ?*@import("cuda_head_fp8.zig").Head = null,
+    /// TF_FLASHNEXT_LMHEAD_AFFINE4=<dir>: group-32 affine-4 head with top-64 exact bf16 rescore.
+    head_a4: ?*@import("cuda_head_a4.zig").Head = null,
     eos: i64,
     layers: [layers_n]Layer,
     n_layers: usize,
@@ -173,6 +175,7 @@ pub const Engine = struct {
         e.n_layers = 0;
         e.collective = null;
         e.head_fp8 = null;
+        e.head_a4 = null;
         e.layer_clock = null;
         e.probe = null;
         e.image_factory = null;
@@ -196,30 +199,7 @@ pub const Engine = struct {
         e.eos = try ple.eosOf(gpa, io, e.model_dir);
         e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
         errdefer e.mixer.free();
-        const head_a4_dir: ?[]const u8 = if (std.c.getenv("TF_FLASHNEXT_LMHEAD_AFFINE4")) |p| blk: {
-            const s = std.mem.span(p);
-            break :blk if (s.len > 0) s else null;
-        } else null;
-        if (head_a4_dir) |a4_dir| {
-            if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
-            const w_path = try std.fs.path.join(gpa, &.{ a4_dir, "words.u32" });
-            defer gpa.free(w_path);
-            const s_path = try std.fs.path.join(gpa, &.{ a4_dir, "scales.bf16" });
-            defer gpa.free(s_path);
-            const b_path = try std.fs.path.join(gpa, &.{ a4_dir, "biases.bf16" });
-            defer gpa.free(b_path);
-            const w_bytes = vocab * (dims / 8) * 4;
-            const g_bytes = vocab * (dims / 32) * 2;
-            const hw = try std.Io.Dir.cwd().readFileAlloc(io, w_path, gpa, .limited(w_bytes + 1));
-            defer gpa.free(hw);
-            const hs = try std.Io.Dir.cwd().readFileAlloc(io, s_path, gpa, .limited(g_bytes + 1));
-            defer gpa.free(hs);
-            const hb = try std.Io.Dir.cwd().readFileAlloc(io, b_path, gpa, .limited(g_bytes + 1));
-            defer gpa.free(hb);
-            if (hw.len != w_bytes or hs.len != g_bytes or hb.len != g_bytes) return error.UnexpectedTensor;
-            e.head_q = try uploadQ4(gpa, driver, hw, hs, hb, vocab, dims / 8);
-            std.log.info("flashnext: lm_head affine4 armed from {s}: {d} MiB codes", .{ a4_dir, w_bytes >> 20 });
-        } else {
+        {
             const head_tensor = try e.store.tensor("language_model.lm_head.weight");
             if (head_tensor.dtype == .bf16) {
                 if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
@@ -236,6 +216,16 @@ pub const Engine = struct {
             }
         }
         errdefer e.head_q.free();
+        if (@import("cuda_head_a4.zig").dirFromEnv()) |a4_dir| {
+            if (world != 1 or e.head_q.n != vocab or e.head_q.native == null) {
+                std.log.err("flashnext: TF_FLASHNEXT_LMHEAD_AFFINE4 needs one rank holding the whole bf16 head (world {d}, {d} rows of {d}, bf16 {s}); refusing", .{
+                    world, e.head_q.n, vocab, if (e.head_q.native == null) "no" else "yes",
+                });
+                return error.HeadA4WholeHeadRequired;
+            }
+            e.head_a4 = try @import("cuda_head_a4.zig").Head.load(gpa, io, driver, a4_dir, vocab, dims);
+        }
+        errdefer if (e.head_a4) |h| h.deinit();
         // TF_FLASHNEXT_LMHEAD_FP8=<dir>: rank through an FP8 copy of this same table and rescore the
         // top-64 from its rows. Resolved here, while the store's maps are still open, and refused on
         // a sharded head: the artifact is the whole vocabulary and the rescore gathers out of the
@@ -302,6 +292,7 @@ pub const Engine = struct {
         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
         e.head_q.free();
         if (e.head_fp8) |h| h.deinit();
+        if (e.head_a4) |h| h.deinit();
         e.mixer.free();
         e.table.deinit();
         e.store.deinit();
@@ -340,7 +331,7 @@ pub const Engine = struct {
     /// The resident weights a pass reads, with the taught layers' pockets.
     pub fn model(e: *Engine) batch.Model {
         const m = e.pockets.mask();
-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head_fp8 = e.head_fp8, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head_fp8 = e.head_fp8, .head_a4 = e.head_a4, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
     }
 
     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.

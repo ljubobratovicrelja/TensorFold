@@ -586,6 +586,7 @@ test {
 // appears under an unreferenced `pub const` never has its test blocks collected.
 test {
     _ = @import("cuda_head_fp8.zig");
+    _ = @import("cuda_head_a4.zig");
 }
 
 // TF_FLASHNEXT_HC_FP8's flag, its per-layer prefix match and its file names: same reason, and the
