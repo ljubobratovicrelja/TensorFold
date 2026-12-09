@@ -385,31 +385,6 @@ pub const Stream = struct {
         return c.check(c.ptr);
     }
 
-    fn budgetActive(s: *const Stream) bool {
-        return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
-    }
-
-    /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
-    pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
-        if (!s.budgetActive()) return null;
-        const done = s.emitted().len;
-        for (tokens, 0..) |t, i| {
-            if (done + i + 1 >= s.think_budget) return i;
-            if (@as(i64, t) == s.think_end) return null;
-        }
-        return null;
-    }
-
-    /// The thinking budget's cut falls within the next `rows` tokens.
-    pub fn budgetWithin(s: *const Stream, rows: usize) bool {
-        return s.budgetActive() and s.emitted().len + rows >= s.think_budget;
-    }
-
-    /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
-    pub fn cutsNext(s: *const Stream) bool {
-        return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
-    }
-
     /// Begin the thinking budget's close: its first token now, the rest forced after it.
     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
@@ -417,13 +392,6 @@ pub const Stream = struct {
         s.force.clearRetainingCapacity();
         s.force.appendSliceAssumeCapacity(s.think_close[1..]);
         return s.think_close[0];
-    }
-
-    /// Tokens a round may commit before the length limit or the thinking budget's cut.
-    pub fn draftRoom(s: *const Stream) i64 {
-        var room = s.budgetLeft();
-        if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len)));
-        return room;
     }
 
     pub fn isEos(s: *const Stream, token: u32) bool {

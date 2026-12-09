@@ -38,6 +38,25 @@ pub fn drawTopk(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, id
         if (!std.math.isFinite(v[i]) or c < 0 or c >= logical) return error.ProposalNonfinite;
         keys[i] = try view.global(@intCast(c));
     }
+    if (s.think_end_bias > 0.0 and ids == null) {
+        if (s.think_end) |end_id| {
+            var max_v: f64 = v[0];
+            var min_i: usize = 0;
+            var found_i: ?usize = null;
+            for (v[0..vals.len], keys[0..vals.len], 0..) |val, k, i| {
+                if (val > max_v) max_v = val;
+                if (val < v[min_i]) min_i = i;
+                if (k == end_id) found_i = i;
+            }
+            const target = max_v + (@as(f64, s.think_end_bias) - 6.0);
+            if (found_i) |j| {
+                if (v[j] < target) v[j] = target;
+            } else {
+                keys[min_i] = end_id;
+                v[min_i] = target;
+            }
+        }
+    }
     return @intCast(try lanes.sampling.choose(gpa, v[0..vals.len], keys[0..vals.len], position, s));
 }
 

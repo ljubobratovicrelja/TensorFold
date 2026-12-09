@@ -83,14 +83,53 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             var masks: [round_streams][]const u32 = undefined;
             var outputs: [round_streams][]u32 = undefined;
             for (drafted[at..][0..n], 0..) |wi, i| {
-                sms[i] = wins[wi].stream.sampling;
+                sms[i] = withThinkBias(wins[wi].stream);
                 masks[i] = wins[wi].masks;
                 outputs[i] = out[wi].sampled[0..wins[wi].rows()];
             }
             try self.ops().drawsMany(self.logits.ptr, ds[0..n], sms[0..n], masks[0..n], outputs[0..n]);
-        } else for (drafted[at..][0..n], ds[0..n]) |wi, d| try self.ops().draws(d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
+        } else for (drafted[at..][0..n], ds[0..n]) |wi, d| try self.ops().draws(d, withThinkBias(wins[wi].stream), wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
         at += n;
     }
+}
+
+fn withThinkBias(s: anytype) ?mtp.Sampling {
+    var sm = s.sampling orelse return null;
+    if (!s.think_open or s.think_budget == 0 or s.think_end < 0) return sm;
+    const done: f64 = @floatFromInt(s.emitted().len);
+    const budget: f64 = @floatFromInt(s.think_budget);
+    const progress = done / budget;
+    if (progress < 0.80) return sm;
+    const ramp = @min(1.0, (progress - 0.80) / 0.45);
+    sm.think_end = @intCast(s.think_end);
+    sm.think_end_bias = @floatCast(0.001 + ramp * 8.0);
+    return sm;
+}
+
+test "withThinkBias ramps from 80% to 125% of think_budget" {
+    const t = std.testing;
+    const Mock = struct {
+        sampling: ?mtp.Sampling = .{ .seed = 1 },
+        think_open: bool = true,
+        think_budget: u32 = 100,
+        think_end: i64 = 42,
+        n: usize = 0,
+        pub fn emitted(self: *const @This()) []const u32 {
+            const buf: [150]u32 = @splat(0);
+            return buf[0..self.n];
+        }
+    };
+    var m = Mock{ .n = 79 };
+    try t.expectEqual(@as(f32, 0.0), withThinkBias(&m).?.think_end_bias);
+    m.n = 80;
+    const at80 = withThinkBias(&m).?;
+    try t.expectEqual(@as(?u32, 42), at80.think_end);
+    try t.expect(at80.think_end_bias > 0.0 and at80.think_end_bias < 0.1);
+    m.n = 125;
+    const at125 = withThinkBias(&m).?;
+    try t.expect(at125.think_end_bias > 8.0);
+    m.think_open = false;
+    try t.expectEqual(@as(f32, 0.0), withThinkBias(&m).?.think_end_bias);
 }
 
 test {

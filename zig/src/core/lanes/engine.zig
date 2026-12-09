@@ -402,7 +402,7 @@ pub const Engine = struct {
             try t.commit(.{ .stream = s, .drafted = p.kind == .head, .rows = @intCast(rows), .parents = if (chain) null else parents, .path = path, .bonus = sampled[path[path.len - 1]] });
         };
         if (e.cfg.root_copies) s.root_copy_miss = p.kind == .copy and path.len < rows;
-        const budget_cut = s.thinkCut(committed.items);
+        const budget_cut: ?usize = null;
         const loop_cut = sm.loopCut(s, committed.items);
         const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
         var cut: ?usize = null;
@@ -463,7 +463,7 @@ pub const Engine = struct {
         if (e.cfg.head_trees and e.cfg.head_lanes > 0 and e.alone and requests.len == 1 and requests[0].depth > 0) {
             const s = requests[0].stream;
             if (s.odds == null) s.odds = shape.Odds.init(shape.start_odds, shape.start_weight);
-            const cap: usize = @intCast(@max(1, @min(@min(shape.max_depth, e.cfg.head_depth), s.draftRoom() - 1)));
+            const cap: usize = @intCast(@max(1, @min(@min(shape.max_depth, e.cfg.head_depth), s.budgetLeft() - 1)));
             const costs = plan_lanes.Costs{ .window = &e.cfg.lane_costs, .head_ms = e.cfg.mtp_step_ms, .over_ms = s.round_over orelse 0, .tree_over_ms = s.tree_over, .measured = if (e.cfg.own_prices and e.cfg.timed) &s.measured else null };
             // every eighth round one size wider than the best, so the odds of deeper lanes stay measured
             const p = try plan_lanes.pick(e.gpa, s.odds.?, costs, e.cfg.head_lanes, cap, try win.graftProspect(e, s), s.rounds % 8 == 4);
@@ -579,8 +579,8 @@ pub const Engine = struct {
 
     /// The thinking budget's or a forced fix's token at the next position instead of the draw.
     pub fn forcedNext(e: *Engine, s: *Stream) !?u32 {
+        _ = e;
         if (s.popForce()) |t| return t;
-        if (s.cutsNext()) return try s.startClose(e.gpa);
         return null;
     }
 
