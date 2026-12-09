@@ -12,6 +12,8 @@ pub const Sampling = struct {
     top_k: u32 = 20,
     top_p: f64 = 0.95,
     min_p: f64 = 0.0,
+    think_end: ?u32 = null,
+    think_end_bias: f32 = 0.0,
 
     /// ln(min_p), -inf when off.
     pub fn minLog(s: Sampling) f64 {

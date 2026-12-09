@@ -62,7 +62,7 @@ pub fn run(gpa: std.mem.Allocator, b: *Cuda, s: *lanes.Stream, hooks: Hooks) !bo
         hooks.committed(hooks.ctx);
         if (s.finished) return false;
         // a loop guard's close or a thinking budget's cut is the lane core's to force: the stream goes there first
-        const forced = s.force.items.len > 0 or s.budgetWithin(state.max_rows);
+        const forced = s.force.items.len > 0;
         const handing = forced or hooks.yield(hooks.ctx);
         try r.keep(v.sampled, landed, !handing);
         if (!handing) continue;

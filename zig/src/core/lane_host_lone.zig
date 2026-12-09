@@ -29,7 +29,7 @@ pub fn reclaim(h: *LaneHost) void {
     const j = job orelse return;
     const s = &j.stream;
     // a forced close the driver would hand straight back stays in the lane core
-    if (s.paused or s.force.items.len > 0 or s.budgetWithin(lone.min_budget) or !takes(h, j) or h.core.activeCount() != 1) return;
+    if (s.paused or s.force.items.len > 0 or !takes(h, j) or h.core.activeCount() != 1) return;
     if (!h.core.detach(s)) return;
     j.prefill_sent = true; // the lane core sent it
     _ = run(h, j, j.began, true);

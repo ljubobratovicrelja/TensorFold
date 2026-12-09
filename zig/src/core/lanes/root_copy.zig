@@ -13,7 +13,7 @@ pub fn prepare(e: *Engine, requests: []const be.DraftRequest) ![]const be.DraftR
             const p = s.proposer orelse continue;
             if (!e.cfg.lone_copies and e.alone) continue;
             const pending = try e.readFeed(r.first orelse continue);
-            const most = @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1);
+            const most = @min(@as(i64, e.cfg.max_copy), s.budgetLeft() - 1);
             const got = p.proposeAfter(s.context.items, &.{pending}, most) catch continue;
             const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
             break :blk got.len >= least and p.lastMatch() >= e.cfg.enter_match;

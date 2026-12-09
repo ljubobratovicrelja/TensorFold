@@ -5,7 +5,7 @@ const Plan = @import("windows.zig").Plan;
 
 pub fn extend(e: *Engine, p: *Plan, copy: []const u32) !void {
     const first = p.count();
-    const limit: usize = @intCast(@max(1, @min(e.cfg.family_width, e.cfg.batch_rows, p.stream.draftRoom())));
+    const limit: usize = @intCast(@max(1, @min(e.cfg.family_width, e.cfg.batch_rows, p.stream.budgetLeft())));
     const room = limit -| (first + 1);
     if (room == 0) return;
     const a = e.arena.allocator();
