@@ -259,7 +259,7 @@ fn admitModelopt(quant: std.json.ObjectMap) !void {
         if (declared_algo != .string) return error.InvalidModeloptEntry;
         if (std.mem.eql(u8, declared_algo.string, "MXFP8")) {
             if (try optional(value.object, "group_size", 32) != 32) return error.UnsupportedModeloptLayout;
-        } else if (std.mem.eql(u8, declared_algo.string, "NVFP4")) {
+        } else if (std.mem.eql(u8, declared_algo.string, "NVFP4") or std.mem.eql(u8, declared_algo.string, "W4A16_NVFP4")) {
             if (try optional(value.object, "group_size", 16) != 16) return error.UnsupportedModeloptLayout;
         } else if (!std.mem.eql(u8, declared_algo.string, "FP8")) return error.UnsupportedModeloptLayout;
     }
