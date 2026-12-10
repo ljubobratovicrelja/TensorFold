@@ -1,4 +1,5 @@
 //! Flash Next on one HIP device: the kernels, a stream, the rank's weights, the host n-gram tables and the scratch.
+//! WARNING (HIP, unported): only supports Qwen3.8-Flash-Next (qwen4_exp). Qwen4-35B-A3B is refused at open.
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -131,6 +132,10 @@ pub const Engine = struct {
         _ = try steps.done(.{ 0, 0 }, .first);
         e.cfg = try config.Config.read(gpa, io, dir);
         errdefer e.cfg.deinit();
+        if (!std.mem.eql(u8, e.cfg.model_type, "qwen4_exp")) {
+            std.log.err("flashnext (HIP): unported for {s}; HIP path only supports Qwen3.8-Flash-Next (qwen4_exp)", .{e.cfg.model_type});
+            return error.UnsupportedCheckpoint;
+        }
         e.ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
         errdefer e.ck.close();
         e.keep = .init(gpa);

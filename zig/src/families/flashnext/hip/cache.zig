@@ -1,4 +1,5 @@
 //! A stream's state on a rank: sparse layers' keys, DeltaNet states, the n-gram tail; a window's per-row snapshots.
+//! WARNING (HIP, unported): hardcodes Qwen3.8-Flash-Next geometry. Not ported to `shape.zig` / Qwen4-35B-A3B.
 const std = @import("std");
 const hip = @import("hip");
 const model = @import("model.zig");

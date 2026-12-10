@@ -1,4 +1,5 @@
 //! The recorded q4_attn_parts with two query heads of one KV head a threadgroup: each key's K and V loaded once.
+//! WARNING (Metal, unported): hardcodes Qwen3.8-Flash-Next `h = 24` query heads. Not ported to `shape.zig`.
 const std = @import("std");
 const mtl = @import("metal");
 const replay = @import("replay.zig");
