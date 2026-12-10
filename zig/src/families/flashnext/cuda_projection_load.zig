@@ -70,6 +70,53 @@ fn uploadMicro(a: std.mem.Allocator, d: *const cuda.Driver, value: Micro) !wt.Q4
     return projection.mxfp8(a, d, .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ value.n, value.k, 1, 1, 1 }, .bytes = value.codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales });
 }
 
+fn e4m3ToF32(b: u8) f32 {
+    const exp: i32 = @intCast((b >> 3) & 0xF);
+    const mant: f32 = @floatFromInt(b & 0x7);
+    if (exp == 0) return mant * (1.0 / 512.0);
+    if (exp == 15 and (b & 0x7) == 7) return 0.0;
+    const scale = std.math.exp2(@as(f32, @floatFromInt(exp - 7)));
+    return (1.0 + mant / 8.0) * scale;
+}
+
+pub fn readNvfp4AsBf16(a: std.mem.Allocator, store: *wt.Store, prefix: []const u8, n: usize, k: usize, out_bf16: []u8) !void {
+    var buf: [512]u8 = undefined;
+    const w = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
+    if (!w.is(.u8, &.{ n, k / 2 })) return error.UnexpectedTensor;
+    const w_bytes = try a.dupe(u8, w.bytes);
+    defer a.free(w_bytes);
+
+    const s = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{prefix}));
+    if (!s.is(.f8_e4m3, &.{ n, k / 16 })) return error.UnexpectedTensor;
+    const s_bytes = try a.dupe(u8, s.bytes);
+    defer a.free(s_bytes);
+
+    const s2 = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{prefix}));
+    if (s2.dtype != .f32 or s2.bytes.len != 4) return error.UnexpectedTensor;
+    const gs2: f32 = @bitCast(std.mem.readInt(u32, s2.bytes[0..4], .little));
+
+    const e2m1 = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+    const out_u16: [*]u16 = @ptrCast(@alignCast(out_bf16.ptr));
+    for (0..n) |row| {
+        const w_row = w_bytes[row * (k / 2) ..][0 .. k / 2];
+        const s_row = s_bytes[row * (k / 16) ..][0 .. k / 16];
+        const d_row = out_u16[row * k ..][0..k];
+        for (0..k / 16) |g| {
+            const scale = e4m3ToF32(s_row[g]) * gs2;
+            for (0..8) |bi| {
+                const byte = w_row[g * 8 + bi];
+                inline for (0..2) |nib_i| {
+                    const nib: u8 = if (nib_i == 0) (byte & 0xF) else (byte >> 4);
+                    const mag = e2m1[nib & 0x7] * scale;
+                    const val: f32 = if ((nib & 0x8) != 0) -mag else mag;
+                    const bits: u32 = @bitCast(val);
+                    d_row[g * 16 + bi * 2 + nib_i] = @truncate(bits >> 16);
+                }
+            }
+        }
+    }
+}
+
 pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {
     var buf: [512]u8 = undefined;
     const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
@@ -83,6 +130,12 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
             defer value.deinit(a);
             if (value.n != n or value.k != k) return error.UnexpectedTensor;
             return uploadMicro(a, d, value);
+        },
+        .u8 => {
+            const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));
+            defer a.free(bytes);
+            try readNvfp4AsBf16(a, store, prefix, n, k, bytes);
+            return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes });
         },
         .u32 => {
             if (!t.is(.u32, &.{ n, k / 8 })) return error.UnexpectedTensor;
@@ -105,6 +158,23 @@ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, pre
         defer value.deinit(a);
         if (value.n != n or value.k != k) return error.UnexpectedTensor;
         return uploadMicro(a, d, value);
+    }
+    if (first.dtype == .u8) {
+        const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));
+        defer a.free(bytes);
+        var at: usize = 0;
+        for (names) |name| {
+            const part_prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name });
+            const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+            if (t.dtype != .u8 or t.rank != 2 or t.dim(1) != k / 2) return error.UnexpectedTensor;
+            const part_n = t.dim(0);
+            const part_bytes = part_n * k * 2;
+            if (part_bytes > bytes.len - at) return error.UnexpectedTensor;
+            try readNvfp4AsBf16(a, store, part_prefix, part_n, k, bytes[at..][0..part_bytes]);
+            at += part_bytes;
+        }
+        if (at != bytes.len) return error.UnexpectedTensor;
+        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes });
     }
     if (first.dtype == .bf16) {
         const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));

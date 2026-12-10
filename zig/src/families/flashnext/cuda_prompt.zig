@@ -216,7 +216,20 @@ pub const Engine = struct {
             }
         }
         errdefer e.head_q.free();
-        if (@import("cuda_head_a4.zig").dirFromEnv()) |a4_dir| {
+        const a4_env = @import("cuda_head_a4.zig").dirFromEnv();
+        const a4_bundled: ?[]u8 = if (a4_env == null) blk: {
+            const sub = try std.fs.path.join(gpa, &.{ e.model_dir, "lmhead-a4" });
+            const probe = try std.fs.path.join(gpa, &.{ sub, "words.u32" });
+            defer gpa.free(probe);
+            if (std.Io.Dir.cwd().access(io, probe, .{})) |_| {
+                break :blk sub;
+            } else |_| {
+                gpa.free(sub);
+                break :blk null;
+            }
+        } else null;
+        defer if (a4_bundled) |sub| gpa.free(sub);
+        if (a4_env orelse a4_bundled) |a4_dir| {
             if (world != 1 or e.head_q.n != vocab or e.head_q.native == null) {
                 std.log.err("flashnext: TF_FLASHNEXT_LMHEAD_AFFINE4 needs one rank holding the whole bf16 head (world {d}, {d} rows of {d}, bf16 {s}); refusing", .{
                     world, e.head_q.n, vocab, if (e.head_q.native == null) "no" else "yes",

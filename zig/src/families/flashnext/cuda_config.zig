@@ -142,17 +142,26 @@ fn modeloptMismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]cons
     return null;
 }
 
-/// One loaded projection's parts: all MXFP8/32, or none listed (BF16); null when mixed or another format.
-fn declared(entries: std.json.ObjectMap, layer: usize, prefix: []const u8, parts: []const []const u8) ?enum { mxfp8, bf16 } {
-    var listed: usize = 0;
+/// One loaded projection's parts: all MXFP8/32, all NVFP4/16, or none listed (BF16); null when mixed or another format.
+fn declared(entries: std.json.ObjectMap, layer: usize, prefix: []const u8, parts: []const []const u8) ?enum { mxfp8, nvfp4, bf16 } {
+    var mxfp8_n: usize = 0;
+    var nvfp4_n: usize = 0;
     var buf: [256]u8 = undefined;
     for (parts) |part| {
         const name = std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.{s}.{s}", .{ layer, prefix, part }) catch unreachable;
         if (entries.get(name) == null) continue;
-        if (!projection(entries, name, "MXFP8", 32)) return null;
-        listed += 1;
+        if (projection(entries, name, "MXFP8", 32)) {
+            mxfp8_n += 1;
+        } else if (projection(entries, name, "NVFP4", 16)) {
+            nvfp4_n += 1;
+        } else {
+            return null;
+        }
     }
-    return if (listed == 0) .bf16 else if (listed == parts.len) .mxfp8 else null;
+    if (mxfp8_n == 0 and nvfp4_n == 0) return .bf16;
+    if (mxfp8_n == parts.len and nvfp4_n == 0) return .mxfp8;
+    if (nvfp4_n == parts.len and mxfp8_n == 0) return .nvfp4;
+    return null;
 }
 
 /// The neurons a Living Weights pocket adds to each shared expert (living's Keys.pocket).
