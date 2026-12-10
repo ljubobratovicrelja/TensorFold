@@ -334,15 +334,25 @@ fn bf16Stack(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream,
         const pair = try gpa.alloc(u8, 2 * row);
         defer gpa.free(pair);
         const gate = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.weight", .{mlp_root}));
-        if (gate.dtype != .bf16 or gate.bytes.len != row or gate.dim(0) != moe_w) return error.Bf16ExpertsNeedSwiglu;
-        @memcpy(pair[0..row], gate.bytes);
-        const gain = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.up_proj.weight", .{mlp_root}));
-        if (gain.dtype != .bf16 or gain.bytes.len != row or gain.dim(0) != moe_w) return error.Bf16ExpertsNeedSwiglu;
-        @memcpy(pair[row..], gain.bytes);
-        try packStackChunked(driver, stream, pack_fn, pair, up, 2 * experts_n, 2, moe_w, dims, "shared gate_up");
-        const sdn = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.down_proj.weight", .{mlp_root}));
-        if (sdn.dtype != .bf16 or sdn.bytes.len != row or sdn.dim(0) != dims) return error.Bf16ExpertsNeedSwiglu;
-        try packStackChunked(driver, stream, pack_fn, sdn.bytes, down, experts_n, 1, dims, moe_w, "shared down");
+        if (gate.dtype == .u8) {
+            try projections.readNvfp4AsBf16(gpa, store, try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj", .{mlp_root}), moe_w, dims, pair[0..row]);
+            try projections.readNvfp4AsBf16(gpa, store, try std.fmt.bufPrint(&buf, "{s}.shared_expert.up_proj", .{mlp_root}), moe_w, dims, pair[row..]);
+            try packStackChunked(driver, stream, pack_fn, pair, up, 2 * experts_n, 2, moe_w, dims, "shared gate_up");
+            const sdn_buf = try gpa.alloc(u8, row);
+            defer gpa.free(sdn_buf);
+            try projections.readNvfp4AsBf16(gpa, store, try std.fmt.bufPrint(&buf, "{s}.shared_expert.down_proj", .{mlp_root}), dims, moe_w, sdn_buf);
+            try packStackChunked(driver, stream, pack_fn, sdn_buf, down, experts_n, 1, dims, moe_w, "shared down");
+        } else {
+            if (gate.dtype != .bf16 or gate.bytes.len != row or gate.dim(0) != moe_w) return error.Bf16ExpertsNeedSwiglu;
+            @memcpy(pair[0..row], gate.bytes);
+            const gain = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.up_proj.weight", .{mlp_root}));
+            if (gain.dtype != .bf16 or gain.bytes.len != row or gain.dim(0) != moe_w) return error.Bf16ExpertsNeedSwiglu;
+            @memcpy(pair[row..], gain.bytes);
+            try packStackChunked(driver, stream, pack_fn, pair, up, 2 * experts_n, 2, moe_w, dims, "shared gate_up");
+            const sdn = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.down_proj.weight", .{mlp_root}));
+            if (sdn.dtype != .bf16 or sdn.bytes.len != row or sdn.dim(0) != dims) return error.Bf16ExpertsNeedSwiglu;
+            try packStackChunked(driver, stream, pack_fn, sdn.bytes, down, experts_n, 1, dims, moe_w, "shared down");
+        }
     }
     return .{ .up = up, .down = down };
 }
