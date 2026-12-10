@@ -402,19 +402,11 @@ pub const Engine = struct {
             try t.commit(.{ .stream = s, .drafted = p.kind == .head, .rows = @intCast(rows), .parents = if (chain) null else parents, .path = path, .bonus = sampled[path[path.len - 1]] });
         };
         if (e.cfg.root_copies) s.root_copy_miss = p.kind == .copy and path.len < rows;
-        const budget_cut: ?usize = null;
-        const loop_cut = sm.loopCut(s, committed.items);
-        const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
         var cut: ?usize = null;
-        if (loop_wins) {
-            cut = loop_cut;
-            path = path[0 .. loop_cut.? + 1];
-            committed.shrinkRetainingCapacity(loop_cut.? + 1);
-        } else if (budget_cut) |c| {
+        if (sm.loopCut(s, committed.items)) |c| {
             cut = c;
             path = path[0 .. c + 1];
-            committed.shrinkRetainingCapacity(c);
-            try committed.append(a, try s.startClose(e.gpa));
+            committed.shrinkRetainingCapacity(c + 1);
         }
         s.rounds += 1;
         var committed_rows: []LogRow = &.{};

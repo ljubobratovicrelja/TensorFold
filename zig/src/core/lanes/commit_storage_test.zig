@@ -110,18 +110,6 @@ test "commit storage: a grammar error leaves publication untouched for retry" {
     try t.expectEqual(@as(usize, 1), try s.commit(a, &.{7}, &row));
     try t.expectEqual(@as(?usize, 1), s.answer_from);
 }
-test "commit storage: failed explicit thinking close retains its forced suffix" {
-    var s = try Stream.init(a, .{ .id = "close", .prompt = &.{ 1, 2 }, .max_new = 128, .think_close = &close, .think_open = true });
-    defer s.deinit(a);
-    try s.force.append(a, 9);
-    var fail = t.FailingAllocator.init(a, .{ .fail_index = 0, .resize_fail_index = 0 });
-    try t.expectError(error.OutOfMemory, s.startClose(fail.allocator()));
-    try t.expect(s.think_open and s.answer_from == null);
-    try t.expectEqualSlices(u32, &.{9}, s.force.items);
-    try t.expectEqual(@as(u32, 3), try s.startClose(a));
-    try t.expect(!s.think_open);
-    try t.expectEqualSlices(u32, close[1..], s.force.items);
-}
 test "commit storage: empty and finished branches allocate and advance no grammar" {
     var rules: Rules = .{};
     var constraint = grammar.Constraint.init(rules.rules(), 1, null);

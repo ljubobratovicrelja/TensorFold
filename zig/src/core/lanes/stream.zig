@@ -385,15 +385,6 @@ pub const Stream = struct {
         return c.check(c.ptr);
     }
 
-    /// Begin the thinking budget's close: its first token now, the rest forced after it.
-    pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
-        try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
-        s.think_open = false;
-        s.force.clearRetainingCapacity();
-        s.force.appendSliceAssumeCapacity(s.think_close[1..]);
-        return s.think_close[0];
-    }
-
     pub fn isEos(s: *const Stream, token: u32) bool {
         return std.mem.indexOfScalar(u32, s.eos, token) != null;
     }

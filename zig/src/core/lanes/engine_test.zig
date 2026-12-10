@@ -165,6 +165,7 @@ const GuardCase = struct {
     cycle_after: usize = 70,
     pattern: []const u32 = &.{ 11, 12, 13 },
     answer_cycles: bool = false,
+    classes: ?Classes = null, // structured output under this test grammar
 };
 
 const GuardOut = struct {
@@ -187,9 +188,17 @@ fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
     defer gpa.free(streams);
     const proposers = try gpa.alloc(SuffixLookup, cases.len);
     defer gpa.free(proposers);
-    for (cases, streams, proposers) |item, *s, *p| {
+    const classes = try gpa.alloc(Classes, cases.len);
+    defer gpa.free(classes);
+    const constraints = try gpa.alloc(grammar.Constraint, cases.len);
+    defer gpa.free(constraints);
+    for (cases, streams, proposers, classes, constraints) |item, *s, *p, *g, *k| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
-        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard });
+        if (item.classes) |given| {
+            g.* = given;
+            k.* = .init(g.rules(), (fake.vocab + 31) / 32, given.after);
+        }
+        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard, .grammar = if (item.classes != null) k else null });
     }
     defer for (streams, proposers) |*s, *p| {
         s.deinit(gpa);
@@ -241,16 +250,19 @@ test "shared rounds commit what each stream commits alone" {
     try std.testing.expectEqualSlices(u32, two[0], together[1]);
 }
 
-test "the thinking budget's forced close is the same drafted, plain and shared" {
+test "a thinking budget forces no close: drafted, plain and shared agree with a budget-less run" {
+    const none = try run(&.{.{ .prompt = &p2 }});
+    defer free(none);
     const drafted = try run(&.{.{ .prompt = &p2, .think_budget = 9 }});
     defer free(drafted);
     const plain = try run(&.{.{ .prompt = &p2, .think_budget = 9, .drafts = false }});
     defer free(plain);
     const shared = try run(&.{ .{ .prompt = &p2, .think_budget = 9 }, .{ .prompt = &p1, .drafts = false } });
     defer free(shared);
+    // the lane core never cuts at the budget: a backend that biases its draw closes the block, not this
+    try std.testing.expectEqualSlices(u32, none[0], drafted[0]);
     try std.testing.expectEqualSlices(u32, plain[0], drafted[0]);
     try std.testing.expectEqualSlices(u32, plain[0], shared[0]);
-    try std.testing.expectEqual(@as(u32, 90), drafted[0][8]);
 }
 
 test "logprob rows follow the committed tokens drafted, plain, shared, sampled and through a forced close" {
@@ -373,17 +385,17 @@ test "structured output: shared rounds with grammar and plain streams commit wha
     }
 }
 
-test "structured output: with thinking the grammar starts after the think end, through a forced close" {
-    const c: Case = .{ .prompt = &p2, .think_budget = 9, .classes = .{ .after = 91 } };
-    const drafted = try run(&.{c});
-    defer free(drafted);
+test "structured output: a loop guard's close arms the grammar at the think end" {
+    const c: GuardCase = .{ .prompt = &p2, .classes = .{ .after = 91 } };
+    const drafted = try runGuard(&.{c}, 5000);
+    defer freeGuard(drafted);
     var plain_case = c;
     plain_case.drafts = false;
-    const plain = try run(&.{plain_case});
-    defer free(plain);
-    try std.testing.expectEqualSlices(u32, plain[0], drafted[0]);
-    try std.testing.expectEqualSlices(u32, &.{ 90, 91 }, drafted[0][8..10]); // the close ends at the think end
-    try expectInGrammar(drafted[0], .{ .after = 91 });
+    const plain = try runGuard(&.{plain_case}, 5000);
+    defer freeGuard(plain);
+    try std.testing.expectEqualSlices(u32, plain[0].emitted, drafted[0].emitted);
+    try std.testing.expect(drafted[0].finished and drafted[0].period != null); // the guard forced the close
+    try expectInGrammar(drafted[0].emitted, .{ .after = 91 }); // from the closed think block on
 }
 
 test "structured output: the grammar's stop token ends a reply that ignores eos" {
@@ -513,7 +525,7 @@ test "a prompt's last token joins its first round's shared window: the same toke
     const on = try runPieces(&cases, true, &j1);
     defer free(on);
     try std.testing.expectEqual(@as(usize, 0), j0);
-    try std.testing.expectEqual(@as(usize, 3), j1); // not the undrafted stream nor the budget cutting the first token
+    try std.testing.expectEqual(@as(usize, 4), j1); // every stream joins its own tail: a budget keeps none out
     for (off, on) |a, b| try std.testing.expectEqualSlices(u32, a, b);
     // and the whole prompts' tokens
     const whole = try run(&cases);
@@ -580,9 +592,9 @@ test "a round's finished prompts get their first drafts in one call (Python's _w
     const whole = try run(&cases);
     defer free(whole);
     for (whole, together) |a, b| try std.testing.expectEqualSlices(u32, a, b);
-    // three joined prompts in one call, the budget-cut one its own, the undrafted none: 2 calls against 4
-    try std.testing.expectEqual(@as(usize, 2), c1);
-    try std.testing.expectEqual(@as(usize, 3), m1);
+    // every drafted prompt joins in one call, the undrafted none: 1 call against 4
+    try std.testing.expectEqual(@as(usize, 1), c1);
+    try std.testing.expectEqual(@as(usize, 4), m1);
     try std.testing.expectEqual(@as(usize, 4), c0);
     try std.testing.expectEqual(@as(usize, 1), m0);
 }
