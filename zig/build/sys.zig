@@ -39,6 +39,10 @@ const Walk = struct {
                 std.mem.indexOf(u8, path, "residency") != null or std.mem.endsWith(u8, path, "cli/tests.zig") or
                 std.mem.endsWith(u8, path, "src/tensorfold.zig") or std.mem.endsWith(u8, path, "cli/cli.zig") or
                 std.mem.endsWith(u8, path, "native/metal.zig") or std.mem.endsWith(u8, path, "src/main.zig");
+            if ((std.mem.endsWith(u8, path, "flashnext/load_memory.zig") or
+                std.mem.endsWith(u8, path, "flashnext/prompt_memory.zig") or
+                std.mem.endsWith(u8, path, "flashnext/shape.zig")) and !m.import_table.contains("flashnext_geometry"))
+                m.addOptions("flashnext_geometry", @import("flashnext_geometry.zig").options(w.b));
             if (needs_memory and !std.mem.endsWith(u8, path, "flashnext/load_memory.zig") and !m.import_table.contains("flashnext_memory"))
                 m.addImport("flashnext_memory", w.memory(target));
         };
@@ -48,7 +52,11 @@ const Walk = struct {
     fn memory(w: *Walk, target: std.Build.ResolvedTarget) *std.Build.Module {
         const key = target.result.zigTriple(w.b.allocator) catch @panic("OOM");
         const slot = w.memory_targets.getOrPut(w.b.allocator, key) catch @panic("OOM");
-        if (!slot.found_existing) slot.value_ptr.* = w.b.createModule(.{ .root_source_file = w.b.path("zig/src/families/flashnext/load_memory.zig"), .target = target });
+        if (!slot.found_existing) {
+            const m = w.b.createModule(.{ .root_source_file = w.b.path("zig/src/families/flashnext/load_memory.zig"), .target = target });
+            m.addOptions("flashnext_geometry", @import("flashnext_geometry.zig").options(w.b));
+            slot.value_ptr.* = m;
+        }
         return slot.value_ptr.*;
     }
 
