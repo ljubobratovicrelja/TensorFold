@@ -92,7 +92,7 @@ pub const Qsa = struct {
     }
 };
 /// The model's window (config max_position_embeddings).
-pub const window: usize = 1048576;
+pub const window: usize = shape.window;
 pub const ple_layer: usize = 1;
 pub const inj_stride: usize = 16;
 pub const wts_stride: usize = 48;
