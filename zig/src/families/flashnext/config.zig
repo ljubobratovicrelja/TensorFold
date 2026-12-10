@@ -16,6 +16,7 @@ pub const Config = struct {
     parsed: std.json.Parsed(std.json.Value),
     text: std.json.ObjectMap,
     quant: std.json.ObjectMap,
+    model_type: []const u8,
     hidden: usize,
     vocab: usize,
     layers: usize,
@@ -36,6 +37,7 @@ pub const Config = struct {
     topk: usize,
     expert_width: usize,
     shared_width: usize,
+    learned_neurons: usize = 0,
     hc_count: usize,
     hc_lowrank: usize,
     index_heads: usize,
@@ -272,9 +274,9 @@ fn isFamily(name: []const u8) bool {
     return false;
 }
 
-/// Refuses a config whose `model_type` is another family's. A root and a text tower naming two families are refused
-/// too: the geometry is read from one and the tag from the other, and no checkpoint publishes that pair.
-fn admitFamily(root: ?std.json.Value, text: ?std.json.Value) !void {
+/// Refuses a config whose `model_type` is another family's, and returns its canonical family tag.
+/// A root and a text tower naming two families are refused too: the geometry is read from one and the tag from the other, and no checkpoint publishes that pair.
+fn admitFamily(root: ?std.json.Value, text: ?std.json.Value) ![]const u8 {
     var seen: ?[]const u8 = null;
     for ([_]?std.json.Value{ root, text }) |tag| {
         const v = tag orelse continue;
@@ -284,7 +286,7 @@ fn admitFamily(root: ?std.json.Value, text: ?std.json.Value) !void {
         if (seen) |before| if (!std.mem.eql(u8, before, name)) return error.NotFlashNext;
         seen = name;
     }
-    if (seen == null) return error.MissingFlashField;
+    return seen orelse error.MissingFlashField;
 }
 
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
@@ -292,7 +294,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
     errdefer parsed.deinit();
     const root = try object(parsed.value);
     const text = if (root.get("text_config")) |v| if (v == .object and v.object.count() > 0) v.object else root else root;
-    try admitFamily(root.get("model_type"), text.get("model_type"));
+    const model_type = try admitFamily(root.get("model_type"), text.get("model_type"));
     const quant = try quantBlock(root, text);
     const method = try quantMethod(quant);
     if (method == .modelopt) try admitModelopt(quant);
@@ -313,6 +315,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
         .parsed = parsed,
         .text = text,
         .quant = quant,
+        .model_type = model_type,
         .hidden = hidden,
         .heads = heads,
         .vocab = try required(text, "vocab_size"),
@@ -332,6 +335,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
         .topk = try required(text, "num_experts_per_tok"),
         .expert_width = try required(text, "moe_intermediate_size"),
         .shared_width = try required(text, "shared_expert_intermediate_size"),
+        .learned_neurons = try optional(text, "tensorfold_learned_neurons", 0),
         .hc_count = try optional(text, "hc_count", 4),
         .hc_lowrank = try optional(text, "hc_lowrank", 320),
         .index_heads = try optional(text, "indexer_n_heads", 4),
