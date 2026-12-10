@@ -62,8 +62,10 @@ pub const Request = struct {
     chunks: []const u32 = &.{},
     /// Decoded intervals [start,end), sorted, nonempty and strictly separated; an empty list uses prompt arithmetic.
     decode_spans: []const [2]u32 = &.{},
-    /// Most reply tokens inside a think block before the engine writes ``think_close`` (0: no limit).
+    /// Most reply tokens inside a think block before the engine steers its draw toward ``think_end`` (0: no limit).
     think_budget: u32 = 0,
+    /// The close's tokens: the loop guard writes them inside a think block, and a backend without the
+    /// draw bias writes them at ``think_budget``.
     think_close: []const u32 = &.{},
     think_end: ?u32 = null,
     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).

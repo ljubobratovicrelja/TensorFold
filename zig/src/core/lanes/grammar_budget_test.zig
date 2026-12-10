@@ -137,6 +137,7 @@ const Case = struct {
     hooked: bool = true, // the grammar has a budget hook (armed or not)
     think_budget: u32 = 0,
     answer_max: u32 = 0,
+    loop_guard: bool = false, // the close comes from a short cycle, not a budget
 };
 
 const Run = struct { tokens: [][]u32, drafted: u64, consulted: usize };
@@ -146,6 +147,10 @@ fn run(cases: []const Case) !Run {
     var cfg = try model();
     defer cfg.deinit(gpa);
     var target: fake.Fake = .{ .gpa = gpa };
+    if (cases[0].loop_guard) {
+        target.cycle_after = 24;
+        target.probe_prompt = cases[0].prompt.len;
+    }
     defer target.deinit();
     var clock: fake.FixedClock = .{};
     var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
@@ -162,9 +167,9 @@ fn run(cases: []const Case) !Run {
     for (cases, streams, proposers, calls, constraints) |c, *s, *p, *g, *k| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
         g.* = .{ .budgeted = c.hooked };
-        k.* = .init(g.rules(), words, if (c.think_budget > 0) 91 else null);
+        k.* = .init(g.rules(), words, if (c.think_budget > 0 or c.loop_guard) 91 else null);
         if (c.budget) try k.arm();
-        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = c.prompt, .max_new = c.max_new, .eos = &.{stop}, .sampling = c.sampling, .drafts = c.drafts, .proposer = p.proposer(), .think_budget = c.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .answer_max = c.answer_max, .grammar = k });
+        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = c.prompt, .max_new = c.max_new, .eos = &.{stop}, .sampling = c.sampling, .drafts = c.drafts, .proposer = p.proposer(), .think_budget = c.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .answer_max = c.answer_max, .grammar = k, .loop_guard = c.loop_guard });
     }
     defer for (streams, proposers, calls) |*s, *p, *g| {
         s.deinit(gpa);
@@ -226,15 +231,15 @@ test "grammar budget: with it on, drafted equals plain and shared rounds equal s
 }
 
 test "grammar budget: with thinking on, the answer limit binds from the think end and drafted still equals plain" {
-    for ([_]u32{ 4, 7 }) |think| for ([_]u32{ 8, 9, 12 }) |answer| {
+    for ([_]u32{ 8, 9, 12 }) |answer| {
         const prompt = prompts[0];
-        const plain = try run(&.{.{ .prompt = prompt, .max_new = 60, .drafts = false, .think_budget = think, .answer_max = answer }});
+        const plain = try run(&.{.{ .prompt = prompt, .max_new = 400, .drafts = false, .loop_guard = true, .answer_max = answer }});
         defer release(plain);
-        const drafted = try run(&.{.{ .prompt = prompt, .max_new = 60, .think_budget = think, .answer_max = answer }});
+        const drafted = try run(&.{.{ .prompt = prompt, .max_new = 400, .loop_guard = true, .answer_max = answer }});
         defer release(drafted);
         try std.testing.expectEqualSlices(u32, plain.tokens[0], drafted.tokens[0]);
         try std.testing.expect(Call.complete(plain.tokens[0], 91));
-    };
+    }
 }
 
 test "grammar budget: off never consults the hook, and the reply is the grammar's without one" {
