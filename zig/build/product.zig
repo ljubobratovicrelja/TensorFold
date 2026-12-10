@@ -50,6 +50,7 @@ const Options = struct {
             .prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files, each checked for its one SASS profile"),
             .other = null,
         };
+        _ = @import("flashnext_geometry.zig").get(b);
         o.other = undeclared(b); // last: it declares only what the lines above did not
         return o;
     }
