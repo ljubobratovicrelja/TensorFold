@@ -1,4 +1,5 @@
 //! Flash Next's tensors as the HIP loader reads them: names, shapes and centred norm storage.
+//! WARNING (HIP, unported): hardcodes Qwen3.8-Flash-Next literals (e.g. 2560, 10240, 48). Not ported to Qwen4-35B-A3B.
 const std = @import("std");
 const Config = @import("../config.zig").Config;
 

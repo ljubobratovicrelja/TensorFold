@@ -1,4 +1,5 @@
 //! Flash Next's launches: stream norms, gates and mixes, the n-gram gate, conv and hashes, indexer, sparse attention.
+//! WARNING (HIP, unported): hardcodes Qwen3.8-Flash-Next geometry (dims=2560, nv=48, q_heads=24). Not ported to Qwen4-35B-A3B.
 
 const Launcher = @import("../launches.zig").Launcher;
 const Module = @import("../module.zig").Module;
