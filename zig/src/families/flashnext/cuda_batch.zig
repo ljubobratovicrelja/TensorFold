@@ -648,7 +648,7 @@ pub fn Pass(comptime Tri: type) type {
             // A probe read-back synchronises the stream at the pass's end, which a capture cannot hold:
             // refused here, before the first copy, as cuda_layer_time.zig refuses its events.
             if (self.probe != null and (cuda.graph.captureStatus(self.stream) catch .active) != .none) {
-                std.debug.print("probe: refused: the pass's stream is inside a CUDA graph capture; set TF_FLASHNEXT_WINDOW_GRAPH=0\n", .{});
+                std.log.warn("probe: refused: the pass's stream is inside a CUDA graph capture; set TF_FLASHNEXT_WINDOW_GRAPH=0", .{});
                 return error.ProbeInCapture;
             }
             if (self.lanes.len > 0) {
@@ -666,7 +666,7 @@ pub fn Pass(comptime Tri: type) type {
             if (self.clock) |c| {
                 // a ranked pass runs the collective's verify, not this loop: say so rather than time nothing
                 if (self.m.collective != null) {
-                    std.debug.print("layer_time: a ranked (TP) pass runs the collective's own verify; this profiler is single-rank\n", .{});
+                    std.log.warn("layer_time: a ranked (TP) pass runs the collective's own verify; this profiler is single-rank", .{});
                     return error.LayerTimeRanked;
                 }
                 try c.begin(self.stream, n, s.cap, pos0, self.m.layers.len);

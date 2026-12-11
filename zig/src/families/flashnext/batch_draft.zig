@@ -1,4 +1,6 @@
 //! A shared round's MTP drafts packed across streams: row-wise steps once, attention per stream, one tail a step.
+//! WARNING (Metal, unported): hardcodes Qwen3.8-Flash-Next literals (dims=2560, wide=10240, q_heads=24, out_k=6144,
+//! proj_n=13952). Not ported to `shape.zig` / Qwen4-35B-A3B.
 const std = @import("std");
 const mtl = @import("metal");
 const lanes = @import("lanes");

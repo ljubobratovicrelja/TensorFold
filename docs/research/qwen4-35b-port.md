@@ -5,6 +5,9 @@ from `running` at `355b2a8a4`. Worktree `~/Projects/TensorFold/.worktrees/runnin
 the record of what the port took, what it measures, and what is still open; the deployment-side
 change is journalled in `~/Spark/JOURNAL.md` (2026-12-05).
 
+> Follow-up: [docs/design/flashnext-dual-geometry.md](../design/flashnext-dual-geometry.md) restores
+> Qwen3.8-Flash-Next support alongside Qwen4-35B-A3B via `-Dflashnext-geometry=flash_next|qwen4_35b`.
+
 Checkpoint: `RadixArk/Qwen4-35B-A3B-NVFP4` (ModelOpt `MIXED_PRECISION` — experts `NVFP4` g16,
 n-gram table `FP8`, every dense projection and `lm_head` BF16; 43.72 GiB, 11 shards, 124,267
 tensors). Base geometry: 40 layers, hidden 2048, 256 experts / 8 active, moe 512, shared 512,

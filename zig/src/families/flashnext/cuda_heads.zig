@@ -4,6 +4,7 @@ const std = @import("std");
 const gdn = @import("cuda_gdn.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const config = @import("config.zig");
+const shape = @import("flashnext_memory").shape;
 
 /// Whether `--kv-cache k8v4` (asymmetric fp8 keys + packed int4 values) is active for the served engine.
 pub var kv4v_active: bool = false;
@@ -126,7 +127,7 @@ pub fn geometryMismatch(c: *const config.Config) ?Wrong {
         .{ .name = "num_experts", .got = c.experts, .want = wt.experts_n },
         .{ .name = "num_experts_per_tok", .got = c.topk, .want = wt.slots - 1 },
         .{ .name = "moe_intermediate_size", .got = c.expert_width, .want = wt.moe_w },
-        .{ .name = "shared_expert_intermediate_size", .got = c.shared_width, .want = wt.shared_w },
+        .{ .name = "shared_expert_intermediate_size", .got = c.shared_width, .want = wt.shared_w + c.learned_neurons },
         .{ .name = "hc_count", .got = c.hc_count, .want = wt.streams },
         .{ .name = "hc_lowrank", .got = c.hc_lowrank, .want = wt.low },
         .{ .name = "linear_num_key_heads", .got = c.key_heads, .want = gdn.nk },
@@ -147,27 +148,46 @@ pub fn geometryMismatch(c: *const config.Config) ?Wrong {
 /// naming the field — the counts below are what every buffer and launch is sized with, so one let through would
 /// mis-run instead of declining.
 pub fn admit(c: *const config.Config) !void {
-    const bad = geometryMismatch(c) orelse return;
-    if (std.mem.eql(u8, bad.name, "rms_norm_eps")) {
-        std.log.err("flashnext: the checkpoint's rms_norm_eps is {d}; this build serves {d}", .{ c.eps, wt.eps });
-    } else if (std.mem.eql(u8, bad.name, "indexer_budget")) {
-        std.log.err("flashnext: the checkpoint's indexer_budget is {d}; this build serves a multiple of {d} tokens up to {d} (--indexer-top-k)", .{ bad.got, wt.index_ratio, wt.index_top_max * wt.index_ratio });
-    } else {
-        std.log.err("flashnext: the checkpoint's {s} is {d}; this build serves {d}", .{ bad.name, bad.got, bad.want });
+    if (geometryMismatch(c)) |bad| {
+        if (shape.forModelType(c.model_type)) |pack| {
+            if (!std.mem.eql(u8, pack.build_name, shape.spec.build_name)) {
+                std.log.err(
+                    "flashnext: checkpoint is {s} ({s} = {d}); this binary serves {s} ({s} = {d}); rebuild with -Dflashnext-geometry={s}",
+                    .{ pack.name, bad.name, bad.got, shape.spec.name, bad.name, bad.want, pack.build_name },
+                );
+                return error.UnsupportedCheckpoint;
+            }
+        }
+        if (std.mem.eql(u8, bad.name, "rms_norm_eps")) {
+            std.log.err("flashnext: the checkpoint's rms_norm_eps is {d}; this build serves {d}", .{ c.eps, wt.eps });
+        } else if (std.mem.eql(u8, bad.name, "indexer_budget")) {
+            std.log.err("flashnext: the checkpoint's indexer_budget is {d}; this build serves a multiple of {d} tokens up to {d} (--indexer-top-k)", .{ bad.got, wt.index_ratio, wt.index_top_max * wt.index_ratio });
+        } else {
+            std.log.err("flashnext: the checkpoint's {s} is {d}; this build serves {d}", .{ bad.name, bad.got, bad.want });
+        }
+        return error.UnsupportedCheckpoint;
     }
-    return error.UnsupportedCheckpoint;
+    if (shape.forModelType(c.model_type)) |pack| {
+        if (!std.mem.eql(u8, pack.build_name, shape.spec.build_name)) {
+            std.log.err(
+                "flashnext: checkpoint model_type {s} belongs to {s}, but this binary serves {s}; rebuild with -Dflashnext-geometry={s}",
+                .{ c.model_type, pack.name, shape.spec.name, pack.build_name },
+            );
+            return error.UnsupportedCheckpoint;
+        }
+    }
 }
 
-/// The published layer roles, ten groups of three DeltaNet layers and a full-attention one.
-const served_layer_types = blk: {
-    @setEvalBranchQuota(4096);
+/// Published layer roles: groups of three DeltaNet layers and a full-attention one.
+fn layerTypesFor(comptime groups: usize) []const u8 {
+    @setEvalBranchQuota(8192);
     var s: []const u8 = "";
-    for (0..10) |_| s = s ++ "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\", ";
-    break :blk s[0 .. s.len - 2];
-};
+    for (0..groups) |_| s = s ++ "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\", ";
+    return s[0 .. s.len - 2];
+}
 
 /// Qwen4-35B-A3B's published text config, as the staged checkpoint carries it: the fields this reader reads.
-const served_config = "{\"architectures\": [\"Qwen4MoeForConditionalGeneration\"], \"model_type\": \"qwen4_moe\", " ++
+const qwen4_35b_config = "{\"architectures\": [\"Qwen4MoeForConditionalGeneration\"], \"model_type\": \"qwen4_moe\", " ++
     "\"quantization\": { \"bits\": 4, \"group_size\": 64, \"mode\": \"affine\" }, \"tie_word_embeddings\": false, " ++
     "\"text_config\": { \"model_type\": \"qwen4_moe_text\", " ++
     "\"hidden_size\": 2048, \"num_attention_heads\": 16, \"num_key_value_heads\": 2, \"head_dim\": 256, " ++
@@ -185,21 +205,50 @@ const served_config = "{\"architectures\": [\"Qwen4MoeForConditionalGeneration\"
     "\"partial_rotary_factor\": 0.25, \"rope_theta\": 10000000, \"rope_type\": \"default\" }, " ++
     "\"mtp\": { \"hybrid\": true, \"layer_types\": [\"full_attention\"], " ++
     "\"mtp_use_hidden_state_from_layer\": null, \"num_hidden_layers\": 1, \"rope_theta\": 10000000 }, " ++
-    "\"layer_types\": [" ++ served_layer_types ++ "] } }";
+    "\"layer_types\": [" ++ layerTypesFor(10) ++ "] } }";
 
-test "the served Qwen4-35B-A3B config is this build's geometry, and one other shape is refused by name" {
+/// Qwen3.8-Flash-Next's published text config, as the healed top-5 checkpoint carries it.
+const flash_next_config = "{\"architectures\": [\"Qwen4ExpForConditionalGeneration\"], \"model_type\": \"qwen4_exp\", " ++
+    "\"quantization\": { \"bits\": 4, \"group_size\": 32, \"mode\": \"affine\" }, \"tie_word_embeddings\": false, " ++
+    "\"text_config\": { \"model_type\": \"qwen4_exp_text\", " ++
+    "\"hidden_size\": 2560, \"num_attention_heads\": 24, \"num_key_value_heads\": 2, \"head_dim\": 256, " ++
+    "\"num_hidden_layers\": 48, \"vocab_size\": 248320, \"rms_norm_eps\": 1e-06, " ++
+    "\"linear_num_key_heads\": 16, \"linear_key_head_dim\": 128, \"linear_num_value_heads\": 48, " ++
+    "\"linear_value_head_dim\": 128, \"linear_conv_kernel_dim\": 4, " ++
+    "\"num_experts\": 512, \"num_experts_per_tok\": 5, \"moe_intermediate_size\": 640, " ++
+    "\"shared_expert_intermediate_size\": 1280, \"hc_count\": 4, \"hc_lowrank\": 320, " ++
+    "\"indexer_n_heads\": 4, \"indexer_kv_heads\": 1, \"indexer_head_dim\": 128, \"indexer_budget\": 2048, " ++
+    "\"indexer_compress_ratio\": 4, \"ple_embed_dim\": 2560, \"ple_conv_kernel_size\": 4, " ++
+    "\"ngram_size\": 3, \"heads_per_ngram\": 8, \"ngram_vocab_size_base\": 10000000, " ++
+    "\"make_ngram_vocab_size_divisible_by\": 512, \"split_ngram_parts\": 128, " ++
+    "\"eos_token_id\": 248044, " ++
+    "\"rope_parameters\": { \"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], " ++
+    "\"partial_rotary_factor\": 0.25, \"rope_theta\": 10000000, \"rope_type\": \"default\" }, " ++
+    "\"mtp\": { \"hybrid\": true, \"layer_types\": [\"full_attention\"], " ++
+    "\"mtp_use_hidden_state_from_layer\": null, \"num_hidden_layers\": 1, \"rope_theta\": 10000000 }, " ++
+    "\"layer_types\": [" ++ layerTypesFor(12) ++ "] } }";
+
+const served_config = switch (shape.served) {
+    .qwen4_35b => qwen4_35b_config,
+    .flash_next => flash_next_config,
+};
+
+const other_config = switch (shape.served) {
+    .qwen4_35b => flash_next_config,
+    .flash_next => qwen4_35b_config,
+};
+
+test "the served geometry's config is admitted, and the other geometry is refused by name" {
     var c = try config.parse(std.testing.allocator, served_config);
     defer c.deinit();
     try std.testing.expect(geometryMismatch(&c) == null);
-    // a checkpoint of another shape reaches the same refusal a real one would: the field is named, nothing runs
-    const other = try std.mem.replaceOwned(u8, std.testing.allocator, served_config, "\"hc_lowrank\": 256", "\"hc_lowrank\": 320");
-    defer std.testing.allocator.free(other);
-    var d = try config.parse(std.testing.allocator, other);
+    // the other geometry's checkpoint reaches the same refusal a real one would: hidden_size is named, nothing runs
+    var d = try config.parse(std.testing.allocator, other_config);
     defer d.deinit();
     const bad = geometryMismatch(&d) orelse return error.UnexpectedlyAdmitted;
-    try std.testing.expectEqualStrings("hc_lowrank", bad.name);
-    try std.testing.expectEqual(@as(usize, 320), bad.got);
-    try std.testing.expectEqual(wt.low, bad.want);
+    try std.testing.expectEqualStrings("hidden_size", bad.name);
+    try std.testing.expectEqual(shape.otherThan(shape.served).dims, bad.got);
+    try std.testing.expectEqual(wt.dims, bad.want);
 }
 
 test "the full heads' widths are the checkpoint constants they replace" {
@@ -213,12 +262,12 @@ test "the full heads' widths are the checkpoint constants they replace" {
     try std.testing.expectEqual(@as(usize, 1024), f.kvRow());
 }
 
-test "half the heads: 5,120 conv channels, 8,240-wide DeltaNet rows, 3,072 values, 7,296-wide attention rows" {
+test "half the heads: halves conv, DeltaNet, and attention head widths from the served geometry" {
     const h = Heads.half;
-    try std.testing.expectEqual(@as(usize, 5120), h.convDim());
-    try std.testing.expectEqual(@as(usize, 8240), h.projWidth());
-    try std.testing.expectEqual(@as(usize, 3072), h.valueDim());
-    try std.testing.expectEqual(@as(usize, 7296), h.projN());
+    try std.testing.expectEqual(gdn.conv_dim / 2, h.convDim());
+    try std.testing.expectEqual(gdn.proj_width / 2, h.projWidth());
+    try std.testing.expectEqual(gdn.value_dim / 2, h.valueDim());
+    try std.testing.expectEqual((2 * (wt.q_heads / 2) + 2 * (wt.kv_heads / 2)) * wt.head_dim + (wt.index_heads + 1) * wt.index_dim, h.projN());
     try std.testing.expectEqual(@as(usize, 512), h.kvRow());
     try std.testing.expectEqual(h.q / h.kv, Heads.full.q / Heads.full.kv);
 }
