@@ -289,7 +289,7 @@ fn packStackChunked(driver: *cuda.Driver, stream: *cuda.Stream, pack_fn: cuda.Fu
     if (src.len != count * row) return error.UnexpectedTensor;
     const per = cuda.experts.Bf16Experts.bytes(1, n, k);
     if ((first + count) * per > dst.len) {
-        std.debug.print("flashnext: {s}: {d} experts of {d}x{d} do not fit their {d}-byte table\n", .{ what, count, n, k, dst.len });
+        std.log.err("flashnext: {s}: {d} experts of {d}x{d} do not fit their {d}-byte table", .{ what, count, n, k, dst.len });
         return error.UnexpectedTensor;
     }
     var stage = try cuda.DeviceBuffer.alloc(driver, @min(count, stack_chunk) * row);
@@ -594,7 +594,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         experts_bf16 = packed_.bf16;
     } else if (!store.has(try std.fmt.bufPrint(&buf, "{s}.switch_mlp.gate_proj.weight", .{mlp_root}))) {
         // refuse by name: a pack of neither layout would otherwise fail on the first missing plane
-        std.debug.print("flashnext: {s} states no expert layout this loader reads (experts.N.gate_proj.weight, experts.gate_up_proj, or switch_mlp.gate_proj.weight)\n", .{mlp_root});
+        std.log.err("flashnext: {s} states no expert layout this loader reads (experts.N.gate_proj.weight, experts.gate_up_proj, or switch_mlp.gate_proj.weight)", .{mlp_root});
         return error.NoExpertLayout;
     } else {
         if (world != 1 or rank != 0) return error.UnsupportedQuantization;

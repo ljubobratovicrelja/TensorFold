@@ -36,21 +36,21 @@ extern "C" __global__ void fn_shift_window(__nv_bfloat16* __restrict__ win, cons
 }
 
 // ---- the DeltaNet chain over a chunk: flashnext_gdn.cu's chain cut into front, rows and norm, with its bits ----
+#include "flashnext_shape.cuh"
 
 namespace fn_gdn {
 constexpr int DK = 128, DV = 128, TAPS = 4;
 // A layer's key and value heads, and one rank's half under the head split: its conv channels and projection row
-// width. These are the served geometry's own counts (shape.zig: Qwen4-35B-A3B's 16 key and 32 value heads of 128
-// lanes), declared once for every kernel below, so a kernel's strides and the widths the loaders upload agree.
+// width. Counts come from flashnext_shape.cuh (-Dflashnext-geometry), matching shape.zig.
 template <int NK, int NV> struct G {
     static constexpr int C = 2 * NK * DK + NV * DV;
     static constexpr int PW = C + NV * DV + 2 * NV;
 };
 
 // The whole layer's heads, for the pending-row kernels that have no _h8 twin (a template's own NK, NV hide these).
-constexpr int NK = 16, NV = 32;
+constexpr int NK = fn_shape::NK, NV = fn_shape::NV;
 // A rank's half (cuda_heads.zig's Heads.half): every head count halves beside the whole layer's.
-constexpr int NK_HALF = NK / 2, NV_HALF = NV / 2;
+constexpr int NK_HALF = fn_shape::NK_HALF, NV_HALF = fn_shape::NV_HALF;
 
 static __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 

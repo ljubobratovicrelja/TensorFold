@@ -175,6 +175,10 @@ fn finishLoad(context: Construction, r: *Run) !*Engine {
     var ple_values: config.PleRef = undefined;
     var attention_scale: f64 = undefined;
     var cfg = try config.Config.read(arena, io, model_dir); // read once: the reference values and the widths
+    if (!std.mem.eql(u8, cfg.model_type, "qwen4_exp")) {
+        std.log.err("flashnext (Metal): unported for {s}; Metal path only supports Qwen3.8-Flash-Next (qwen4_exp)", .{cfg.model_type});
+        return error.UnsupportedCheckpoint;
+    }
     r.ngram = @import("index.zig").ngramSpelling(index.object.get("weight_map").?.object);
     if (r.window.ssd_experts != null or r.window.ple_on_ssd or r.window.fsr_trace != null) {
         var widths = try @import("widths.zig").Widths.init(arena, &cfg);
