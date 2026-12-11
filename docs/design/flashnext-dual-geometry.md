@@ -1,10 +1,10 @@
 # Flash Next dual geometry: serving Qwen3.8-Flash-Next and Qwen4-35B-A3B
 
-Status: steps 1–8 complete and verified on GPU (steps 9–10 rename/cleanup deferred as separate follow-ups).
+Status: in progress (analysis and baseline done; implementation just started).
 
 - Branch `flashnext-dual-geometry`, worktree `/home/relja/Projects/TensorFold/.worktrees/running/.worktrees/dual-geometry`
-  (from `running` @ ab19a2d7e).
-- Baseline worktree (`355b2a8a4`) was used for greedy output parity and then removed.
+  (from `running` @ ab19a2d7e). The worktrees are nested inside the `running` worktree, so `git status` there shows `.worktrees/`.
+- Baseline worktree, detached, pre-port: `.../running/.worktrees/baseline-q38` @ 355b2a8a4, already built. Remove it when done.
 
 ## Why
 
@@ -50,19 +50,17 @@ runtime shape; far larger and riskier). Caveat: `-Dfatbins` prebuilt images are 
 
 ## Done
 
-- Build option `-Dflashnext-geometry=flash_next|qwen4_35b` (default `qwen4_35b`) wired through `zig/build/flashnext_geometry.zig`, `zig/build/sys.zig`, `zig/build/cuda_fatbin.zig`, and `zig/build/product.zig`.
-- `zig/src/families/flashnext/shape.zig` holds both `flash_next` and `qwen4_35b` `Spec`s with comptime sanity checks, `forModelType`, `otherThan`, `window`, and `hc_slices`.
-- `zig/kernels/cuda/flashnext_shape.cuh` maps `TF_FLASHNEXT_GEOMETRY_*` to `DIMS`, `HC_SLICES`, `NK`, `NV` for `flashnext_batch.cu` (`flashnext_gdn_fused.cuh`, `flashnext_gdn_tpr.cuh`) and `flashnext_hc.cu`.
-- `cuda_prompt_wt.zig` (`window`) and `cuda_mix.zig` (`per = low / sk`) derived from `shape`.
-- `config.zig` stores `model_type` and `learned_neurons`, and admits `W4A16_NVFP4` (group_size 16) in `admitModelopt` (Qwen3.8 uses it on `mtp.layers.*.mlp.experts` and `model.visual.blocks.*.mlp.linear_fc*`).
-- `cuda_heads.zig` `admit` names both geometries and `-Dflashnext-geometry=<x>` on mismatch, and its unit tests cover both geometries.
-- `cli/hub.zig`, `cli/info.zig`, `cli/models.zig` restored distinct titles (`Qwen3.8 Flash Next` for `qwen4_exp`, `Qwen4-35B-A3B` for `qwen4_moe`).
-- Unported Metal (`batch_forward.zig`, `batch_draft.zig`, `attn2.zig`, `engine_load.zig`) and HIP (`hip/tensors.zig`, `hip/cache.zig`, `hip/engine.zig`, `src/hip/launches/flashnext.zig`) paths carry explicit warnings and refuse `qwen4_moe` at load.
-- GPU verification on NVIDIA GB10 (`sm_121`):
-  - `flash_next` build (`-Dgpu=spark -Dflashnext-geometry=flash_next`): refused `qwen4-35b-nvfp4-fp8` (`UnsupportedCheckpoint`); loaded `~/Models/az-fp4-local-top5` (48 layers, MTP + copies, `--parallel 2`) and matched the `355b2a8a4` baseline greedy outputs bit-for-bit on both test prompts.
-  - Default `qwen4_35b` build (`-Dgpu=spark`): refused `az-fp4-local-top5` (`UnsupportedCheckpoint`); loaded `~/Models/qwen4-35b-nvfp4-fp8` (40 layers, `--kv-cache k16v8`, `--parallel 2`, MTP + copies) and served greedy completions cleanly.
+- Toolchain: zig 0.17.0 at `~/Tools/tools/zig-0.17.0` (put on PATH). Build: `zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc`
+  (about 3 min), binary `zig-out/native/bin/tensorfold-native`.
+- Baseline built; Qwen3.8 pack `~/Models/az-fp4-local-top5` (hidden 2560, 48 layers, 512 experts, top-5) loads all 48 layers.
+- Reference outputs from the baseline NOT captured yet: the server died with its shell twice (use a daemon task, or `setsid nohup`).
+  Server command: `tensorfold-native serve MODEL --host 127.0.0.1 --port 8011 --context 16384 --no-update-check --temperature 0
+  --no-thinking`; then POST `/v1/chat/completions` with `temperature 0`. Save to `/tmp/ref/q38_*.json` (not persisted; redo).
+- `zig/src/families/flashnext/shape.zig` rewritten in the dual-geometry worktree, UNCOMMITTED and UNBUILT: `Spec`, `flash_next` and
+  `qwen4_35b` specs, `spec` picked by `@import("flashnext_geometry").geometry`, the same top-level constants as before, plus
+  `window`, `hc_slices`, `forModelType`, `otherThan` and comptime sanity checks. It does not compile until step 1 below exists.
 
-## Remaining (optional follow-ups)
+## Remaining (commit after each item)
 
 1. `zig/build/flashnext_geometry.zig`: enum option (declare `b.option` once; cache), an options module named `flashnext_geometry`
    with field `geometry`; import it into the `flashnext_memory` module in `zig/build/sys.zig` (`Walk.memory`). Pass a macro such as
@@ -84,10 +82,10 @@ runtime shape; far larger and riskier). Caveat: `-Dfatbins` prebuilt images are 
 8. GPU verification (the user stopped the service on :8005; restart it afterwards): build `flash_next`, serve the 3.8 pack, compare
    greedy output with the baseline binary on the same prompts, MTP drafts on and `--parallel` > 1. Then build the default, serve
    `~/Models/qwen4-35b-nvfp4-fp8`, and confirm tokens are unchanged against `running`.
-9. Rename (last, mechanical, keep deprecation aliases for `TF_FLASHNEXT_*`, CLI flags and Electron strings): `families/flashnext`
-   to a neutral name; resolve `qwen4_exp` (3.8's tag) vs the unrelated `qwen4` family.
-10. Cleanup: split `cuda_draft2_fwd.zig` (3.2k lines) and `config.zig` fixtures; replace raw `debug.print` with errors that name the
-    tensor and sizes; retire dead experiment flags once the owner confirms which.
+9. **Repo-wide `flashnext` identifier rename (deferred)**: 301 files across `zig/build`, `zig/src`, `zig/tests`, `app/`, and `.github/` reference `flashnext` (including kernel contract registries, `fatbin_flashnext_*` symbols, `TF_FLASHNEXT_*` env vars with strict count tests in `environment_flashnext_test.zig`, and Electron UI strings). User-facing titles (`Qwen3.8 Flash Next`, `Qwen4-35B-A3B`) and stale comments are cleaned up; a full identifier rename should be its own dedicated mechanical PR validated against all CI host steps.
+10. **Cleanup (partially done)**:
+    - Done: `config.zig` tests and inline JSON fixtures extracted to `config_test.zig`; `cuda_prompt_load.zig` and `cuda_batch.zig` error/warning `std.debug.print` calls replaced with `std.log.err` / `std.log.warn`; pointer added in `docs/research/qwen4-35b-port.md`.
+    - Remaining (deferred): split `cuda_draft2_fwd.zig` (3.2k lines) and `roles_gen.zig` (1.1k lines); retire dead experimental `TF_FLASHNEXT_*` flags once the owner confirms which are still needed.
 
 ## Housekeeping
 
