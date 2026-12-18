@@ -33,6 +33,7 @@ test {
     _ = @import("request_admission_http_test.zig");
     _ = @import("vision_markers_test.zig");
     _ = @import("images_rows_test.zig");
+    _ = @import("mistral_vision_test.zig");
     _ = @import("embedding_protocol_test.zig");
     _ = @import("embedding_service_test.zig");
     _ = @import("readout_service_test.zig");
