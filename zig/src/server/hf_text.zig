@@ -5,6 +5,7 @@ const template = @import("template");
 const json = @import("json");
 const model_text = @import("model_text.zig");
 const KimiText = @import("kimi_text.zig").KimiText;
+const MistralText = @import("mistral_text.zig").MistralText;
 const dsv41_chat = @import("dsv41_chat");
 const dsv41 = if (@hasDecl(dsv41_chat, "template")) dsv41_chat.template else dsv41_chat;
 const Value = json.Value;
@@ -29,6 +30,7 @@ pub const HfText = struct {
     arena: std.heap.ArenaAllocator,
     tok: tokenizer.Tokenizer,
     native_kimi: ?*KimiText = null,
+    native_mistral: ?*MistralText = null,
     source: []const u8 = "",
     native_deepseek: bool = false,
     schema_prompt: bool = true, // TF_DSV41_SCHEMA_PROMPT: response_format's schema as the encoder's ``## Response Format``
@@ -65,6 +67,19 @@ pub const HfText = struct {
             };
             return t;
         };
+        const params = readJson(io, a, dir, "params.json");
+        if (params == .object and params.object.get("hybrid_layer_pattern") != null and params.object.get("gdp") != null) {
+            if (template_override != null) {
+                problem.* = "Mistral NemoChonk uses the release Tekken v15 renderer; --chat-template is unsupported";
+                return error.Load;
+            }
+            t.native_mistral = MistralText.load(gpa, io, dir) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                problem.* = try std.fmt.allocPrint(pa, "cannot load Mistral tekken.json ({s})", .{@errorName(err)});
+                return error.Load;
+            };
+            return t;
+        }
         t.tok = tokenizer.loadTokenizer(io, gpa, dir) catch |e| {
             problem.* = try std.fmt.allocPrint(pa, "cannot read {s}/tokenizer.json ({s})", .{ dir, @errorName(e) });
             return error.Load;
@@ -141,7 +156,7 @@ pub const HfText = struct {
     pub fn deinit(t: *HfText) void {
         if (t.compiled) |*c| c.deinit();
         if (t.tool_compiled) |*c| c.deinit();
-        if (t.native_kimi) |kimi| kimi.deinit() else t.tok.deinit();
+        if (t.native_kimi) |kimi| kimi.deinit() else if (t.native_mistral) |m| m.deinit() else t.tok.deinit();
         t.arena.deinit();
         t.gpa.destroy(t);
     }
@@ -287,6 +302,7 @@ pub const HfText = struct {
 
     pub fn text(t: *HfText) model_text.Text {
         if (t.native_kimi) |kimi| return kimi.text();
+        if (t.native_mistral) |m| return m.text();
         return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .ctx = t, .vtable = &.{
             .encode = encodeFn,
             .decode = decodeFn,
@@ -305,7 +321,9 @@ pub const HfText = struct {
     }
 
     pub fn identity(t: *const HfText, a: Allocator) Allocator.Error![32]u8 {
-        return if (t.native_kimi) |kimi| kimi.identity() else tokenizer.identity(&t.tok, a);
+        if (t.native_kimi) |kimi| return kimi.identity();
+        if (t.native_mistral) |m| return m.identity();
+        return tokenizer.identity(&t.tok, a);
     }
 
     fn specialFn(ctx: *anyopaque, id: u32) bool {
@@ -379,6 +397,7 @@ pub const HfText = struct {
 
     /// What renders chat, for the start-up line: an operator sees when a checkpoint's own Jinja goes unused.
     pub fn renderer(t: *const HfText) []const u8 {
+        if (t.native_mistral != null) return "Mistral Tekken v15";
         if (t.native_deepseek) return if (t.unread_template) "the DeepSeek-V4.x encoder (encoding.py); the checkpoint's own chat template is not used, --chat-template FILE uses it" else "the DeepSeek-V4.x encoder (encoding.py)";
         if (t.overridden) return "the --chat-template file";
         return if (t.source.len > 0 or t.tool_source.len > 0) "the checkpoint's" else "none: chat requests are refused, completion prompts are served";
