@@ -177,6 +177,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "nemochonk_mxfp4_moe", .flags = glue, .min_sm = 121 },
     .{ .name = "nemochonk_gdp", .flags = glue, .min_sm = 121 },
     .{ .name = "nemochonk_dsa", .flags = glue, .min_sm = 121 },
+    .{ .name = "nemochonk_vision", .flags = glue, .min_sm = 121 },
 };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
