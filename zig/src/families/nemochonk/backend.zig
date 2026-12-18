@@ -15,7 +15,14 @@ const Stream = lanes.Stream;
 
 pub const prompt_rows = st.prompt_rows;
 pub const max_window = st.decode_rows;
+const cobatch_pf_rows: usize = 1920;
 const ring: usize = 512;
+
+const PendingPrefill = struct {
+    stream: *Stream,
+    at: usize,
+    end: usize,
+};
 
 const gb10_costs_bf16 = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 31.0 },
@@ -113,6 +120,7 @@ pub const Backend = struct {
     vt: ?*vision.Tower = null,
     image_tokens: u32 = 0,
     src_dev: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
+    pending_prefill: ?PendingPrefill = null,
 
     pub fn init(gpa: Allocator, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32, vision_tower: ?*vision.Tower, image_tokens: u32) !Backend {
         const has_mtp = drafts and w.mtp != null;
@@ -272,6 +280,7 @@ pub const Backend = struct {
     }
 
     fn upload(x: *Backend, dst: u64, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
         try x.d.check(x.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, x.s.handle), "cuMemcpyHtoDAsync");
     }
 
@@ -448,8 +457,25 @@ pub const Backend = struct {
         snap.drop(x.gpa, x.s, saved);
     }
 
+    fn hasActiveDecoders(x: *const Backend, exclude: *const Stream) bool {
+        var it = x.lanes_map.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.* != exclude and e.value_ptr.fill == null) return true;
+        }
+        return false;
+    }
+
+    fn flushPendingPrefill(x: *Backend) !void {
+        const pp = x.pending_prefill orelse return;
+        x.pending_prefill = null;
+        const l = x.lanes_map.getPtr(pp.stream) orelse return;
+        if (pp.stream.isCancelled()) return;
+        _ = try x.chunk(pp.stream, l, @intCast(pp.end - pp.at));
+    }
+
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const x = self(ptr);
+        try x.flushPendingPrefill();
         const l = try x.opening(s);
         errdefer x.dropLane(s);
         while (!try x.chunk(s, l, 0)) {}
@@ -457,9 +483,27 @@ pub const Backend = struct {
 
     fn prefillStep(ptr: *anyopaque, s: *Stream, cap: u32) anyerror!bool {
         const x = self(ptr);
+        try x.flushPendingPrefill();
         const going = if (x.lanes_map.getPtr(s)) |l| l.fill != null else false;
         const l = if (going) x.lanes_map.getPtr(s).? else try x.opening(s);
         errdefer x.dropLane(s);
+        const p = s.prompt();
+        const at = l.fill.?;
+        if (s.isCancelled()) return error.Cancelled;
+        if (s.images.len == 0 and x.hasActiveDecoders(s)) {
+            const max_step: usize = if (cap > 0) @min(@as(usize, cap), cobatch_pf_rows) else cobatch_pf_rows;
+            var end = @min(p.len, at + max_step);
+            var hit_mark = false;
+            for (s.reuse.marks) |mk| if (mk > at and mk <= end) {
+                end = mk;
+                hit_mark = true;
+            };
+            if (end < p.len and !hit_mark) {
+                x.pending_prefill = .{ .stream = s, .at = at, .end = end };
+                s.fill_at.store(@intCast(end), .monotonic);
+                return false;
+            }
+        }
         return x.chunk(s, l, cap);
     }
 
@@ -592,30 +636,100 @@ pub const Backend = struct {
             total_rows += n;
         }
 
-        const bucket = scoreBucket(max_pos, x.w.config.dsa_topk);
-        if (bucket > 0) try x.sc.ensureScoreLen(x.d, bucket);
-        const n_splits: usize = if (total_rows <= 16 and max_pos > 128) st.mqa_splits else 1;
-        key.score_bucket = bucket;
-        key.n_splits = @intCast(n_splits);
-
-        // Stage all dynamic inputs before entering captured CUDA graph.
-        const pos_dev = x.sc.dsa_pos_dev.ptr;
-        try x.upload(x.sc.ids.ptr, std.mem.sliceAsBytes(host_toks[0..total_rows]));
-        try x.upload(pos_dev, std.mem.sliceAsBytes(host_pos[0..windows.len]));
-        if (key.sampled_mask != 0) {
-            try x.upload(x.row_rules.ptr, std.mem.sliceAsBytes(host_rules[0..total_rows]));
-            try x.upload(x.meta.ptr, std.mem.sliceAsBytes(host_meta[0..total_rows]));
+        // Co-batch a pending prefill chunk with the decode lanes in ONE forward pass (Sarathi-Serve piggyback).
+        var ran_mixed = false;
+        if (x.pending_prefill) |pp| {
+            x.pending_prefill = null;
+            if (windows.len < 8 and !pp.stream.isCancelled()) {
+                if (x.lanes_map.getPtr(pp.stream)) |pf_lane| {
+                    const p = pp.stream.prompt();
+                    const pf_rows = pp.end - pp.at;
+                    const pf_sl = &x.slots[pf_lane.slot];
+                    if (x.use_mtp and pf_lane.need_mtp_bridge) {
+                        try fwd.runMtp(x.d, x.s, x.w, x.k, pf_sl, &x.sc, p[pp.at .. pp.at + 1], pf_sl.last_hidden.ptr, pp.at - 1, 0, 0);
+                        pf_lane.mtp_len = pp.at;
+                        pf_lane.need_mtp_bridge = false;
+                    }
+                    var mix_batch: [8]fwd.BatchLane = undefined;
+                    mix_batch[0] = .{ .slot = pf_sl, .pos0 = pp.at, .row0 = 0, .rows = pf_rows, .snap = false };
+                    for (0..windows.len) |i| {
+                        mix_batch[1 + i] = batch[i];
+                        mix_batch[1 + i].row0 += pf_rows;
+                    }
+                    try x.upload(x.sc.ids.ptr, std.mem.sliceAsBytes(p[pp.at..pp.end]));
+                    try x.upload(x.sc.ids.ptr + pf_rows * 4, std.mem.sliceAsBytes(host_toks[0..total_rows]));
+                    if (key.sampled_mask != 0) {
+                        try x.upload(x.row_rules.ptr, std.mem.sliceAsBytes(host_rules[0..total_rows]));
+                        try x.upload(x.meta.ptr, std.mem.sliceAsBytes(host_meta[0..total_rows]));
+                    }
+                    try fwd.runTrunkBatchDev(x.d, x.s, x.w, x.k, mix_batch[0 .. 1 + windows.len], &x.sc, x.sc.ids.ptr, pf_rows + total_rows, total_rows, x.sc.logits_f32.ptr, x.mtp_hist.ptr, .{}, .{});
+                    if (x.use_mtp) {
+                        const dim_b = x.w.config.dim * 2;
+                        const last_h = x.sc.normed.ptr + (pf_rows - 1) * dim_b;
+                        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(pf_sl.last_hidden.ptr, last_h, dim_b, x.s.handle), "copy pf last_hidden");
+                    }
+                    const v = x.w.config.vocab_size;
+                    const tok_dst = x.ring_tok.ptr + ring * 4;
+                    const all_mask: u8 = (@as(u8, 1) << @intCast(windows.len)) - 1;
+                    if (key.sampled_mask == 0) {
+                        try x.k.argmaxF32(x.s, x.sc.logits_f32.ptr, x.sc.argmax_part.ptr, tok_dst, 0, total_rows, v);
+                    } else if (key.sampled_mask == all_mask) {
+                        try x.k.f32ToBf16(x.s, x.sc.logits_f32.ptr, x.sc.logits_bf16.ptr, total_rows * v);
+                        try x.k.draws.drawRows(x.s, x.sc.logits_bf16.ptr, v, x.row_rules.ptr, x.meta.ptr, tok_dst, total_rows, x.sc.draw_scratch.ptr);
+                    } else {
+                        for (batch[0..windows.len], 0..) |bl, i| {
+                            const is_s = ((key.sampled_mask >> @intCast(i)) & 1) != 0;
+                            const lg = x.sc.logits_f32.ptr + bl.row0 * v * 4;
+                            if (!is_s) {
+                                try x.k.argmaxF32(x.s, lg, x.sc.argmax_part.ptr, tok_dst + bl.row0 * 4, 0, bl.rows, v);
+                            } else {
+                                const bf = x.sc.logits_bf16.ptr + bl.row0 * v * 2;
+                                try x.k.f32ToBf16(x.s, lg, bf, bl.rows * v);
+                                try x.k.draws.drawRows(x.s, bf, v, x.row_rules.ptr + bl.row0 * @sizeOf(cuda.sample.Rule), x.meta.ptr + bl.row0 * 4, tok_dst + bl.row0 * 4, bl.rows, x.sc.draw_scratch.ptr);
+                            }
+                        }
+                    }
+                    if (x.use_mtp) {
+                        const n_abs = pf_rows - 1;
+                        if (n_abs > 0) {
+                            try fwd.runMtp(x.d, x.s, x.w, x.k, pf_sl, &x.sc, p[pp.at + 1 .. pp.end], x.sc.normed.ptr, pp.at, 0, 0);
+                        }
+                        pf_lane.mtp_len = pp.end - 1;
+                        pf_lane.need_mtp_bridge = true;
+                    }
+                    pf_lane.fill = pp.end;
+                    pf_lane.len = pp.end;
+                    ran_mixed = true;
+                }
+            }
         }
 
-        var vctx: VerifyCtx = .{
-            .x = x,
-            .batch = batch[0..windows.len],
-            .sampled_mask = key.sampled_mask,
-            .total_rows = total_rows,
-            .gcfg = .{ .pos_buf = pos_dev, .pos_offset = 0, .score_bucket = bucket, .n_splits = n_splits },
-        };
-        const fp = x.sc.dsa_scores.ptr;
-        _ = try x.verify_graphs.run(key, x.s, fp, .{ .ctx = &vctx, .run = VerifyCtx.run });
+        if (!ran_mixed) {
+            const bucket = scoreBucket(max_pos, x.w.config.dsa_topk);
+            if (bucket > 0) try x.sc.ensureScoreLen(x.d, bucket);
+            const n_splits: usize = if (total_rows <= 16 and max_pos > 128) st.mqa_splits else 1;
+            key.score_bucket = bucket;
+            key.n_splits = @intCast(n_splits);
+
+            // Stage all dynamic inputs before entering captured CUDA graph.
+            const pos_dev = x.sc.dsa_pos_dev.ptr;
+            try x.upload(x.sc.ids.ptr, std.mem.sliceAsBytes(host_toks[0..total_rows]));
+            try x.upload(pos_dev, std.mem.sliceAsBytes(host_pos[0..windows.len]));
+            if (key.sampled_mask != 0) {
+                try x.upload(x.row_rules.ptr, std.mem.sliceAsBytes(host_rules[0..total_rows]));
+                try x.upload(x.meta.ptr, std.mem.sliceAsBytes(host_meta[0..total_rows]));
+            }
+
+            var vctx: VerifyCtx = .{
+                .x = x,
+                .batch = batch[0..windows.len],
+                .sampled_mask = key.sampled_mask,
+                .total_rows = total_rows,
+                .gcfg = .{ .pos_buf = pos_dev, .pos_offset = 0, .score_bucket = bucket, .n_splits = n_splits },
+            };
+            const fp = x.sc.dsa_scores.ptr;
+            _ = try x.verify_graphs.run(key, x.s, fp, .{ .ctx = &vctx, .run = VerifyCtx.run });
+        }
 
         var got: [st.decode_batch_rows]u32 = undefined;
         try x.readTokens(ring, got[0..total_rows]);
@@ -814,6 +928,9 @@ pub const Backend = struct {
     }
 
     fn dropLane(x: *Backend, s: *const Stream) void {
+        if (x.pending_prefill) |pp| if (pp.stream == s) {
+            x.pending_prefill = null;
+        };
         if (x.lanes_map.fetchRemove(s)) |kv| {
             var l = kv.value;
             if (l.media) |m| m.deinit();
