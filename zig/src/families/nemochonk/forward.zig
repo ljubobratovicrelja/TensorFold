@@ -119,31 +119,38 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
         try matmul(k, s, sc.dsa_idx_q_in.ptr, total_rows, dsa.idx_wq_b, sc.dsa_idx_q.ptr, part);
     }
 
-    if (!graph_mode and batch.len == 1 and total_rows > st.dsa_sub_rows) {
-        const bl = batch[0];
-        const kc = bl.slot.kCacheLayer(kv_idx, c.head_dim);
-        const vc = bl.slot.vCacheLayer(kv_idx, c.head_dim);
-        const ic = bl.slot.idxCacheLayer(kv_idx, c.dsa_idx_dim);
-        var sub_off: usize = 0;
-        while (sub_off < total_rows) {
-            const sub_n = @min(st.dsa_sub_rows, total_rows - sub_off);
-            const sub_pos0 = bl.pos0 + sub_off;
-            const sub_max = sub_pos0 + sub_n;
-            var sub_dl: kern.DsaLanes = .{ .n = 1 };
-            sub_dl.l[0] = .{ .k_cache = kc, .v_cache = vc, .idx_cache = ic, .pos0 = @intCast(sub_pos0), .row0 = 0, .rows = @intCast(sub_n) };
+    if (!graph_mode and total_rows > st.dsa_sub_rows) {
+        for (batch) |bl| {
+            const kc = bl.slot.kCacheLayer(kv_idx, c.head_dim);
+            const vc = bl.slot.vCacheLayer(kv_idx, c.head_dim);
+            const ic = bl.slot.idxCacheLayer(kv_idx, c.dsa_idx_dim);
+            var sub_off: usize = 0;
+            while (sub_off < bl.rows) {
+                const sub_n = @min(st.dsa_sub_rows, bl.rows - sub_off);
+                const sub_row = bl.row0 + sub_off;
+                const sub_pos0 = bl.pos0 + sub_off;
+                const sub_max = sub_pos0 + sub_n;
+                var sub_dl: kern.DsaLanes = .{ .n = 1 };
+                sub_dl.l[0] = .{ .k_cache = kc, .v_cache = vc, .idx_cache = ic, .pos0 = @intCast(sub_pos0), .row0 = 0, .rows = @intCast(sub_n) };
 
-            var topk_ptr: u64 = 0;
-            if (sub_max > c.dsa_topk) {
-                const q_idx_sub = sc.dsa_idx_q.ptr + sub_off * c.dsa_idx_heads * c.dsa_idx_dim * 2;
-                const w_sub = sc.dsa_idx_kw.ptr + sub_off * idx_kw_stride * 2;
-                try k.dsaIndexerTc(s, q_idx_sub, w_sub, c.dsa_idx_dim, idx_kw_stride, ic, sc.dsa_scores.ptr, sub_n, sub_pos0, c.dsa_idx_heads, sub_max);
-                try k.dsaTopkLanes(s, sc.dsa_scores.ptr, sc.dsa_topk.ptr, c.dsa_topk, sub_max, sub_n, sub_dl);
-                topk_ptr = sc.dsa_topk.ptr;
+                var topk_ptr: u64 = 0;
+                if (sub_max > c.dsa_topk) {
+                    const q_idx_sub = sc.dsa_idx_q.ptr + sub_row * c.dsa_idx_heads * c.dsa_idx_dim * 2;
+                    const w_sub = sc.dsa_idx_kw.ptr + sub_row * idx_kw_stride * 2;
+                    if (sub_n >= 8) {
+                        try k.dsaIndexerTc(s, q_idx_sub, w_sub, c.dsa_idx_dim, idx_kw_stride, ic, sc.dsa_scores.ptr, sub_n, sub_pos0, c.dsa_idx_heads, sub_max);
+                    } else {
+                        try k.dsaIndexerLanes(s, q_idx_sub, w_sub, c.dsa_idx_dim, idx_kw_stride, sc.dsa_scores.ptr, c.dsa_idx_heads, sub_max, sub_n, sub_dl);
+                    }
+                    try k.dsaTopkLanes(s, sc.dsa_scores.ptr, sc.dsa_topk.ptr, c.dsa_topk, sub_max, sub_n, sub_dl);
+                    topk_ptr = sc.dsa_topk.ptr;
+                }
+                const q_sub = sc.dsa_qkv.ptr + sub_row * qkv_stride * 2;
+                const o_sub = sc.dsa_attn_out.ptr + sub_row * q_dim * 2;
+                const n_splits: usize = if (sub_n <= 16 and sub_max > 128) st.mqa_splits else 1;
+                try k.dsaMqaTcLanes(s, q_sub, qkv_stride, topk_ptr, sc.mqa_part_out.ptr, sc.mqa_part_ml.ptr, o_sub, sub_n, sub_n, c.n_heads, c.dsa_topk, n_splits, sub_dl);
+                sub_off += sub_n;
             }
-            const q_sub = sc.dsa_qkv.ptr + sub_off * qkv_stride * 2;
-            const o_sub = sc.dsa_attn_out.ptr + sub_off * q_dim * 2;
-            try k.dsaMqaTcLanes(s, q_sub, qkv_stride, topk_ptr, 0, 0, o_sub, sub_n, sub_n, c.n_heads, c.dsa_topk, 1, sub_dl);
-            sub_off += sub_n;
         }
     } else {
         var topk_ptr: u64 = 0;
