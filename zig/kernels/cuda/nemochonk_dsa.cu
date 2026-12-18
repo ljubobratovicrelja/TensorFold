@@ -1,5 +1,6 @@
 // NemoChonk (Mistral Large 5) DSA NoPE Sparse MQA: strided LN, multi-lane KV write, TC indexer, radix top-k, 16-head TC MQA.
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -36,6 +37,19 @@ __device__ __forceinline__ uint32_t pack2(__nv_bfloat16 a, __nv_bfloat16 b) {
     const uint16_t ua = *reinterpret_cast<const uint16_t*>(&a);
     const uint16_t ub = *reinterpret_cast<const uint16_t*>(&b);
     return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
+}
+__device__ __forceinline__ uint8_t bf16_to_fp8(__nv_bfloat16 x) {
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(bf16_f32(x), __NV_SATFINITE, __NV_E4M3));
+}
+__device__ __forceinline__ uint4 fp8x8_to_bf16x8(uint2 u) {
+    __nv_bfloat16 out[8];
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&u);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const __nv_fp8_e4m3 f = *reinterpret_cast<const __nv_fp8_e4m3*>(&b[k]);
+        out[k] = f32_bf16(static_cast<float>(f));
+    }
+    return *reinterpret_cast<const uint4*>(out);
 }
 
 __device__ __forceinline__ float block_sum(float v, float* smem) {
@@ -101,6 +115,29 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_kv_idx_write_lanes(
     if (d < D_kv) {
         ln.k_cache[dst * D_kv + d] = qkv[r * qkv_stride + q_dim + d];
         ln.v_cache[dst * D_kv + d] = qkv[r * qkv_stride + q_dim + D_kv + d];
+    }
+    if (d < D_idx && idx_k != nullptr && ln.idx_cache != nullptr) {
+        ln.idx_cache[dst * D_idx + d] = idx_k[r * D_idx + d];
+    }
+}
+
+// Multi-lane FP8 E4M3 KV + BF16 indexer K cache write.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_kv_idx_write_lanes_fp8(
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ idx_k,
+    int q_dim, int qkv_stride, int D_kv, int D_idx,
+    const DsaLanes lanes) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r_local = blockIdx.y;
+    const int li = blockIdx.z;
+    if (li >= lanes.n) return;
+    const DsaLane& ln = lanes.l[li];
+    if (r_local >= ln.rows) return;
+    const size_t r = static_cast<size_t>(ln.row0 + r_local);
+    const size_t dst = static_cast<size_t>(lane_pos0(lanes, li) + r_local);
+    if (d < D_kv) {
+        reinterpret_cast<uint8_t*>(ln.k_cache)[dst * D_kv + d] = bf16_to_fp8(qkv[r * qkv_stride + q_dim + d]);
+        reinterpret_cast<uint8_t*>(ln.v_cache)[dst * D_kv + d] = bf16_to_fp8(qkv[r * qkv_stride + q_dim + D_kv + d]);
     }
     if (d < D_idx && idx_k != nullptr && ln.idx_cache != nullptr) {
         ln.idx_cache[dst * D_idx + d] = idx_k[r * D_idx + d];
@@ -334,7 +371,8 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_dsa_topk_lanes(
 // Loads each KV block ONCE across all 16 Q heads (16x less KV traffic!).
 // When n_splits == 1, writes BF16 directly to out_bf16; when n_splits > 1, writes FP32 partial_out/partial_ml.
 // Grid: (max_rows, n_splits, n_lanes), Block: 128 threads (4 warps).
-extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes(
+template <bool KV_FP8>
+__device__ __forceinline__ void dsa_mqa_tc_lanes_impl(
     const __nv_bfloat16* __restrict__ q_buf,
     int q_stride,
     const int32_t* __restrict__ topk_idx,
@@ -342,7 +380,7 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes(
     float* __restrict__ partial_ml,
     __nv_bfloat16* __restrict__ out_bf16,
     int n_heads, int topk, int n_splits,
-    const DsaLanes lanes) {
+    const DsaLanes& lanes) {
     constexpr int D = 256;
     constexpr int H = 16;
     constexpr int BKV = 32;
@@ -416,7 +454,14 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes(
             const int c = (i & 31) * 8;
             const int kp = sm_pos[kr];
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (kp >= 0) v = *reinterpret_cast<const uint4*>(kc + static_cast<size_t>(kp) * D + c);
+            if (kp >= 0) {
+                if constexpr (KV_FP8) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + static_cast<size_t>(kp) * D + c);
+                    v = fp8x8_to_bf16x8(u);
+                } else {
+                    v = *reinterpret_cast<const uint4*>(kc + static_cast<size_t>(kp) * D + c);
+                }
+            }
             *reinterpret_cast<uint4*>(&sm_kv[kr][c]) = v;
         }
         __syncthreads();
@@ -472,7 +517,14 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes(
             const int c = (i & 31) * 8;
             const int kp = sm_pos[kr];
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (kp >= 0) v = *reinterpret_cast<const uint4*>(vc + static_cast<size_t>(kp) * D + c);
+            if (kp >= 0) {
+                if constexpr (KV_FP8) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + static_cast<size_t>(kp) * D + c);
+                    v = fp8x8_to_bf16x8(u);
+                } else {
+                    v = *reinterpret_cast<const uint4*>(vc + static_cast<size_t>(kp) * D + c);
+                }
+            }
             *reinterpret_cast<uint4*>(&sm_kv[kr][c]) = v;
         }
         __syncthreads();
@@ -539,6 +591,20 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes(
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes(
+    const __nv_bfloat16* __restrict__ q_buf, int q_stride, const int32_t* __restrict__ topk_idx,
+    float* __restrict__ partial_out, float* __restrict__ partial_ml, __nv_bfloat16* __restrict__ out_bf16,
+    int n_heads, int topk, int n_splits, const DsaLanes lanes) {
+    dsa_mqa_tc_lanes_impl<false>(q_buf, q_stride, topk_idx, partial_out, partial_ml, out_bf16, n_heads, topk, n_splits, lanes);
+}
+
+extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_mqa_tc_lanes_fp8(
+    const __nv_bfloat16* __restrict__ q_buf, int q_stride, const int32_t* __restrict__ topk_idx,
+    float* __restrict__ partial_out, float* __restrict__ partial_ml, __nv_bfloat16* __restrict__ out_bf16,
+    int n_heads, int topk, int n_splits, const DsaLanes lanes) {
+    dsa_mqa_tc_lanes_impl<true>(q_buf, q_stride, topk_idx, partial_out, partial_ml, out_bf16, n_heads, topk, n_splits, lanes);
 }
 
 // Merge split-K MQA outputs into BF16 out [R, n_heads, D=256]. Grid: (n_heads, R), Block: 256 threads.

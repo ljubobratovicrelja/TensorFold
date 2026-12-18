@@ -108,7 +108,8 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
             .rows = @intCast(bl.rows),
         };
     }
-    try k.kvIdxWriteLanes(s, sc.dsa_qkv.ptr, sc.dsa_idx_k.ptr, q_dim, qkv_stride, c.head_dim, c.dsa_idx_dim, max_rows, dl);
+    const kv8 = batch[0].slot.kv8;
+    try k.kvIdxWriteLanes(s, sc.dsa_qkv.ptr, sc.dsa_idx_k.ptr, q_dim, qkv_stride, c.head_dim, c.dsa_idx_dim, max_rows, dl, kv8);
 
     const graph_mode = gcfg.pos_buf != 0;
     const any_sparse = if (graph_mode) (gcfg.score_bucket > 0) else (max_pos > c.dsa_topk);
@@ -148,7 +149,7 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
                 const q_sub = sc.dsa_qkv.ptr + sub_row * qkv_stride * 2;
                 const o_sub = sc.dsa_attn_out.ptr + sub_row * q_dim * 2;
                 const n_splits: usize = if (sub_n <= 16 and sub_max > 128) st.mqa_splits else 1;
-                try k.dsaMqaTcLanes(s, q_sub, qkv_stride, topk_ptr, sc.mqa_part_out.ptr, sc.mqa_part_ml.ptr, o_sub, sub_n, sub_n, c.n_heads, c.dsa_topk, n_splits, sub_dl);
+                try k.dsaMqaTcLanes(s, q_sub, qkv_stride, topk_ptr, sc.mqa_part_out.ptr, sc.mqa_part_ml.ptr, o_sub, sub_n, sub_n, c.n_heads, c.dsa_topk, n_splits, sub_dl, kv8);
                 sub_off += sub_n;
             }
         }
@@ -164,7 +165,7 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
             topk_ptr = sc.dsa_topk.ptr;
         }
         const n_splits: usize = if (gcfg.n_splits > 0) gcfg.n_splits else if (total_rows <= 16 and eff_max_pos > 128) st.mqa_splits else 1;
-        try k.dsaMqaTcLanes(s, sc.dsa_qkv.ptr, qkv_stride, topk_ptr, sc.mqa_part_out.ptr, sc.mqa_part_ml.ptr, sc.dsa_attn_out.ptr, total_rows, max_rows, c.n_heads, c.dsa_topk, n_splits, dl);
+        try k.dsaMqaTcLanes(s, sc.dsa_qkv.ptr, qkv_stride, topk_ptr, sc.mqa_part_out.ptr, sc.mqa_part_ml.ptr, sc.dsa_attn_out.ptr, total_rows, max_rows, c.n_heads, c.dsa_topk, n_splits, dl, kv8);
     }
 
     try matmul(k, s, sc.dsa_attn_out.ptr, total_rows, dsa.wo, sc.mixer_out.ptr, part);

@@ -115,6 +115,7 @@ pub const Backend = struct {
     draft_graphs: cuda.graph_cache.Cache(DraftKey),
     next: u64 = 0,
     context: usize,
+    kv8: bool = false,
     use_mtp: bool,
     mtp_depth: u32,
     vt: ?*vision.Tower = null,
@@ -122,14 +123,14 @@ pub const Backend = struct {
     src_dev: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
     pending_prefill: ?PendingPrefill = null,
 
-    pub fn init(gpa: Allocator, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32, vision_tower: ?*vision.Tower, image_tokens: u32) !Backend {
+    pub fn init(gpa: Allocator, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32, vision_tower: ?*vision.Tower, image_tokens: u32, kv8: bool) !Backend {
         const has_mtp = drafts and w.mtp != null;
         const slots = try gpa.alloc(st.Slot, n_slots);
         errdefer gpa.free(slots);
         var built: usize = 0;
         errdefer for (slots[0..built]) |*sl| sl.deinit();
         for (slots) |*sl| {
-            sl.* = try st.Slot.init(d, &w.config, context, has_mtp);
+            sl.* = try st.Slot.init(d, &w.config, context, has_mtp, kv8);
             built += 1;
         }
         const free = try gpa.alloc(bool, n_slots);
@@ -196,6 +197,7 @@ pub const Backend = struct {
             .verify_graphs = vg,
             .draft_graphs = dg,
             .context = context,
+            .kv8 = kv8,
             .use_mtp = has_mtp and depth > 0,
             .mtp_depth = depth,
             .vt = vision_tower,
@@ -432,7 +434,7 @@ pub const Backend = struct {
     }
 
     pub fn snapBytes(x: *const Backend, at: u32) u64 {
-        return snap.bytes(&x.w.config, at, x.use_mtp);
+        return snap.bytes(&x.w.config, at, x.use_mtp, x.kv8);
     }
 
     pub fn saveState(x: *Backend, owner: ?*anyopaque, at: u32) !*snap.Saved {

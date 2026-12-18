@@ -30,21 +30,24 @@ pub const Slot = struct {
     rule: DeviceBuffer, // cuda.sample.Rule
     n_kv_layers: usize,
     context: usize,
+    kv8: bool = false,
     n_gdp: usize,
     gdp_ssm_layer_bytes: usize,
     gdp_conv_layer_bytes: usize,
 
-    pub fn bytesPerSlot(c: *const cfg.Config, context: usize, has_mtp: bool) u64 {
+    pub fn bytesPerSlot(c: *const cfg.Config, context: usize, has_mtp: bool, kv8: bool) u64 {
         const n_kv = c.n_dsa + @as(usize, if (has_mtp) 1 else 0);
-        const kv_b = @as(u64, n_kv) * context * (2 * c.head_dim + c.dsa_idx_dim) * 2;
+        const kv_elem: u64 = if (kv8) 1 else 2;
+        const kv_b = @as(u64, n_kv) * context * (2 * c.head_dim * kv_elem + c.dsa_idx_dim * 2);
         const ssm_b = @as(u64, c.n_gdp) * c.gdp_v_heads * c.gdp_v_dim * c.gdp_qk_dim * 4;
         const conv_b = @as(u64, c.n_gdp) * (c.gdp_conv_kernel - 1) * c.gdpConvDim() * 2;
         return kv_b + (2 + max_snap) * (ssm_b + conv_b) + c.dim * 2 + c.vocab_size * 4 + @sizeOf(cuda.sample.Rule);
     }
 
-    pub fn init(d: *const cuda.Driver, c: *const cfg.Config, context: usize, has_mtp: bool) !Slot {
+    pub fn init(d: *const cuda.Driver, c: *const cfg.Config, context: usize, has_mtp: bool, kv8: bool) !Slot {
         const n_kv = c.n_dsa + @as(usize, if (has_mtp) 1 else 0);
-        const kv_layer_b = context * c.head_dim * 2;
+        const kv_elem: usize = if (kv8) 1 else 2;
+        const kv_layer_b = context * c.head_dim * kv_elem;
         const idx_layer_b = context * c.dsa_idx_dim * 2;
         const ssm_layer_b = c.gdp_v_heads * c.gdp_v_dim * c.gdp_qk_dim * 4;
         const conv_layer_b = (c.gdp_conv_kernel - 1) * c.gdpConvDim() * 2;
@@ -89,6 +92,7 @@ pub const Slot = struct {
             .rule = rule,
             .n_kv_layers = n_kv,
             .context = context,
+            .kv8 = kv8,
             .n_gdp = c.n_gdp,
             .gdp_ssm_layer_bytes = ssm_layer_b,
             .gdp_conv_layer_bytes = conv_layer_b,
@@ -133,10 +137,12 @@ pub const Slot = struct {
     }
 
     pub fn kCacheLayer(sl: *const Slot, layer: usize, head_dim: usize) u64 {
-        return sl.k_cache.ptr + layer * sl.context * head_dim * 2;
+        const elem: usize = if (sl.kv8) 1 else 2;
+        return sl.k_cache.ptr + layer * sl.context * head_dim * elem;
     }
     pub fn vCacheLayer(sl: *const Slot, layer: usize, head_dim: usize) u64 {
-        return sl.v_cache.ptr + layer * sl.context * head_dim * 2;
+        const elem: usize = if (sl.kv8) 1 else 2;
+        return sl.v_cache.ptr + layer * sl.context * head_dim * elem;
     }
     pub fn idxCacheLayer(sl: *const Slot, layer: usize, idx_dim: usize) u64 {
         return sl.idx_cache.ptr + layer * sl.context * idx_dim * 2;
