@@ -16,7 +16,8 @@ pub fn backend(o: api.Open) ?[]const u8 {
         if (o.mtp_confidence != null and o.drafter != null) return "--mtp-confidence stops the MTP head's chains, and with --drafter DFlash2 drafts instead: serve without one of them";
     } else if (o.mtp_drafts != null or o.mtp_confidence != null) {
         if (!std.mem.eql(u8, o.model_type, nemotron.native.model_type) and
-            !std.mem.eql(u8, o.model_type, nemotron.omni.model_type))
+            !std.mem.eql(u8, o.model_type, nemotron.omni.model_type) and
+            !std.mem.eql(u8, o.model_type, "mistral_large5"))
             return "--mtp-drafts: this CUDA family's drafts are not tunable; serve it without --mtp-drafts or --mtp-confidence";
     }
     if (o.policy.len > 0) return "--policy is not supported by this CUDA build";

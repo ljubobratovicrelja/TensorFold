@@ -2,15 +2,17 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const cfg = @import("config.zig");
+const kern = @import("kernels.zig");
 
-const Allocator = std.mem.Allocator;
 const DeviceBuffer = cuda.DeviceBuffer;
 const Stream = cuda.Stream;
 
-pub const prompt_rows: usize = 256;
-pub const decode_rows: usize = 16;
+pub const prompt_rows: usize = 2048;
+pub const dsa_sub_rows: usize = 128; // sub-chunk DSA indexer/MQA so score buffer stays small at 512k
+pub const decode_rows: usize = 16; // max rows per single stream window
+pub const decode_batch_rows: usize = 64; // max combined rows across all active parallel lanes in verify()
 pub const mqa_splits: usize = 8;
-pub const max_snap: usize = 4; // per-step GDP snapshots for zero-replay rollback up to 5-token verify windows
+pub const max_snap: usize = 5; // per-step GDP snapshots for zero-replay rollback up to 6-token verify windows
 
 /// One active sequence's caches: 8 DSA + 1 optional MTP KV/indexer caches, 32 GDP recurrent & conv states.
 pub const Slot = struct {
@@ -21,10 +23,10 @@ pub const Slot = struct {
     gdp_conv: DeviceBuffer, // [n_gdp, 3, 16896] BF16
     gdp_ssm_snap: DeviceBuffer, // [max_snap, n_gdp, 24, 64, 128] FP32 per-step snapshots
     gdp_conv_snap: DeviceBuffer, // [max_snap, n_gdp, 3, 16896] BF16 per-step snapshots
-    gdp_ssm_bak: DeviceBuffer, // fallback backup if window > max_snap + 1
+    gdp_ssm_bak: DeviceBuffer,
     gdp_conv_bak: DeviceBuffer,
-    last_hidden: DeviceBuffer, // [1, dim] BF16 (last committed trunk hidden state for MTP)
-    last_logits: DeviceBuffer, // [1, vocab] FP32 (first draw after prefill)
+    last_hidden: DeviceBuffer, // [1, dim] BF16
+    last_logits: DeviceBuffer, // [1, vocab] FP32
     rule: DeviceBuffer, // cuda.sample.Rule
     n_kv_layers: usize,
     context: usize,
@@ -123,6 +125,13 @@ pub const Slot = struct {
         try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.gdp_conv.ptr, sl.gdp_conv_bak.ptr, sl.gdp_conv.len, s.handle), "restore gdp_conv");
     }
 
+    pub fn restoreGdpSnap(sl: *const Slot, d: *const cuda.Driver, s: Stream, step: usize) !void {
+        const ssm_src = sl.gdp_ssm_snap.ptr + step * sl.gdp_ssm.len;
+        const conv_src = sl.gdp_conv_snap.ptr + step * sl.gdp_conv.len;
+        try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.gdp_ssm.ptr, ssm_src, sl.gdp_ssm.len, s.handle), "restore gdp_ssm snap");
+        try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.gdp_conv.ptr, conv_src, sl.gdp_conv.len, s.handle), "restore gdp_conv snap");
+    }
+
     pub fn kCacheLayer(sl: *const Slot, layer: usize, head_dim: usize) u64 {
         return sl.k_cache.ptr + layer * sl.context * head_dim * 2;
     }
@@ -132,18 +141,14 @@ pub const Slot = struct {
     pub fn idxCacheLayer(sl: *const Slot, layer: usize, idx_dim: usize) u64 {
         return sl.idx_cache.ptr + layer * sl.context * idx_dim * 2;
     }
-    pub fn restoreGdpSnap(sl: *const Slot, d: *const cuda.Driver, s: Stream, step: usize) !void {
-        const ssm_src = sl.gdp_ssm_snap.ptr + step * sl.gdp_ssm.len;
-        const conv_src = sl.gdp_conv_snap.ptr + step * sl.gdp_conv.len;
-        try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.gdp_ssm.ptr, ssm_src, sl.gdp_ssm.len, s.handle), "restore gdp_ssm snap");
-        try d.check(d.api.cuMemcpyDtoDAsync_v2(sl.gdp_conv.ptr, conv_src, sl.gdp_conv.len, s.handle), "restore gdp_conv snap");
-    }
-
     pub fn gdpSsmLayer(sl: *const Slot, layer: usize) u64 {
         return sl.gdp_ssm.ptr + layer * sl.gdp_ssm_layer_bytes;
     }
     pub fn gdpSsmSnapLayer(sl: *const Slot, layer: usize) u64 {
         return sl.gdp_ssm_snap.ptr + layer * sl.gdp_ssm_layer_bytes;
+    }
+    pub fn gdpConvLayer(sl: *const Slot, layer: usize) u64 {
+        return sl.gdp_conv.ptr + layer * sl.gdp_conv_layer_bytes;
     }
     pub fn gdpConvSnapLayer(sl: *const Slot, layer: usize) u64 {
         return sl.gdp_conv_snap.ptr + layer * sl.gdp_conv_layer_bytes;
@@ -154,158 +159,254 @@ pub const Slot = struct {
     pub fn gdpConvSnapStrideElems(sl: *const Slot) usize {
         return sl.gdp_conv.len / 2;
     }
-    pub fn gdpConvLayer(sl: *const Slot, layer: usize) u64 {
-        return sl.gdp_conv.ptr + layer * sl.gdp_conv_layer_bytes;
-    }
 };
 
-/// Shared activation & kernel scratch sized for up to `max_rows` (prompt_rows = 256).
+/// Shared forward scratch allocated once per Backend.
 pub const Scratch = struct {
     max_rows: usize,
-    context: usize,
-    ids: DeviceBuffer, // [max_rows] u32
-    streams: DeviceBuffer, // [max_rows, 3, dim] BF16
-    normed: DeviceBuffer, // [max_rows, dim] BF16
-    shortcut_normed: DeviceBuffer, // [max_rows, dim] BF16
-    mixer_out: DeviceBuffer, // [max_rows, dim] BF16
-    ffn_out: DeviceBuffer, // [max_rows, dim] BF16
-    routed_out: DeviceBuffer, // [max_rows, dim] BF16
+    score_len: usize,
+    ids: DeviceBuffer,
+    streams: DeviceBuffer, // [R, S, dim] BF16
+    normed: DeviceBuffer, // [R, dim] BF16
+    shortcut_normed: DeviceBuffer, // [R, dim] BF16
+    mixer_out: DeviceBuffer, // [R, dim] BF16
+    ffn_inter: DeviceBuffer, // [R, hidden_dim] BF16
+    ffn_out: DeviceBuffer, // [R, dim] BF16
+    routed_out: DeviceBuffer, // [R, dim] BF16
 
-    // GDP scratch
-    gdp_q: DeviceBuffer, // [max_rows, 3072] BF16
-    gdp_k: DeviceBuffer, // [max_rows, 9216] BF16
-    gdp_v: DeviceBuffer, // [max_rows, 4608] BF16
-    gdp_q_c: DeviceBuffer, // post-conv Q
-    gdp_k_c: DeviceBuffer, // post-conv K
-    gdp_v_c: DeviceBuffer, // post-conv V
-    gdp_gate: DeviceBuffer, // [max_rows, 1536] BF16
-    gdp_decay: DeviceBuffer, // [max_rows, 24] BF16
-    gdp_beta: DeviceBuffer, // [max_rows, 72] BF16
-    gdp_o: DeviceBuffer, // [max_rows, 1536] BF16
-    gdp_onorm: DeviceBuffer, // [max_rows, 1536] BF16
+    // Fused GDP buffers
+    gdp_proj: DeviceBuffer, // [R, gdp_pw] BF16
+    gdp_qn: DeviceBuffer, // [R, n_heads, 128] FP32
+    gdp_kn: DeviceBuffer, // [R, n_heads, H_hh, 128] FP32
+    gdp_vn: DeviceBuffer, // [R, n_heads, H_hh, 64] FP32
+    gdp_ab: DeviceBuffer, // [R, n_heads, 4] FP32
+    gdp_o: DeviceBuffer, // [R, gate_dim] BF16
+    gdp_onorm: DeviceBuffer, // [R, gate_dim] BF16
 
-    // DSA scratch
-    dsa_q: DeviceBuffer, // [max_rows, 4096] BF16
-    dsa_k: DeviceBuffer, // [max_rows, 256] BF16
-    dsa_v: DeviceBuffer, // [max_rows, 256] BF16
-    dsa_attn_out: DeviceBuffer, // [max_rows, 4096] BF16
-    dsa_idx_q_in: DeviceBuffer, // [max_rows, 3072] BF16
-    dsa_idx_q: DeviceBuffer, // [max_rows, 512] BF16
-    dsa_idx_k_raw: DeviceBuffer, // [max_rows, 128] BF16
-    dsa_idx_k: DeviceBuffer, // [max_rows, 128] BF16
-    dsa_idx_w: DeviceBuffer, // [max_rows, 4] BF16
-    dsa_scores: DeviceBuffer, // [max_rows, context] FP32
-    dsa_topk: DeviceBuffer, // [max_rows, topk] int32
-    mqa_part_out: DeviceBuffer, // [max_rows, 16, mqa_splits, 256] FP32
-    mqa_part_ml: DeviceBuffer, // [max_rows, 16, mqa_splits, 2] FP32
+    // Fused DSA buffers
+    dsa_qkv: DeviceBuffer, // [R, q_dim + 2*head_dim] BF16
+    dsa_idx_kw: DeviceBuffer, // [R, idx_dim + idx_heads] BF16
+    dsa_idx_k: DeviceBuffer, // [R, idx_dim] BF16
+    dsa_idx_q_in: DeviceBuffer, // [R, dim] BF16
+    dsa_idx_q: DeviceBuffer, // [R, idx_heads * idx_dim] BF16
+    dsa_scores: DeviceBuffer, // [dsa_sub_rows, score_len] FP32 (grows lazily)
+    dsa_topk: DeviceBuffer, // [dsa_sub_rows, dsa_topk] i32
+    mqa_part_out: DeviceBuffer, // [decode_batch_rows, n_heads, mqa_splits, head_dim] FP32
+    mqa_part_ml: DeviceBuffer, // [decode_batch_rows, n_heads, mqa_splits, 2] FP32
+    dsa_attn_out: DeviceBuffer, // [R, q_dim] BF16
 
-    // Dense FFN / MoE scratch
-    ffn_inter: DeviceBuffer, // [max_rows, max(hidden_dim, shared_inter)] BF16
-    router_logits: DeviceBuffer, // [max_rows, num_experts] FP32
-    top_idx: DeviceBuffer, // [max_rows, top_k] int32
-    top_wt: DeviceBuffer, // [max_rows, top_k] FP32
-    latent_in: DeviceBuffer, // [max_rows, latent] BF16
-    moe_inter: DeviceBuffer, // [max_rows * top_k, expert_hidden] BF16
-    moe_pair_out: DeviceBuffer, // [max_rows * top_k, latent] FP32
-    latent_out: DeviceBuffer, // [max_rows, latent] BF16
+    // Grouped TC MoE buffers
+    router_logits: DeviceBuffer, // [R, E] FP32
+    top_idx: DeviceBuffer, // [R, top_k] i32
+    top_wt: DeviceBuffer, // [R, top_k] FP32
+    moe_members: DeviceBuffer, // [R * top_k] i32
+    moe_items: DeviceBuffer, // [(R * top_k + E) * 3] i32
+    moe_counts: DeviceBuffer, // [2] i32
+    latent_in: DeviceBuffer, // [R, latent] BF16
+    moe_inter: DeviceBuffer, // [R * top_k, expert_hidden] BF16
+    moe_pair_out: DeviceBuffer, // [R * top_k, latent] FP32
+    latent_out: DeviceBuffer, // [R, latent] BF16
 
-    // MTP + LM head + qmmf split-K partials
-    mtp_e: DeviceBuffer, // [max_rows, dim] BF16
-    mtp_h: DeviceBuffer, // [max_rows, dim] BF16
-    mtp_cat: DeviceBuffer, // [max_rows, 2*dim] BF16
-    mtp_res: DeviceBuffer, // [max_rows, dim] BF16
-    logits_f32: DeviceBuffer, // [decode_rows, vocab] FP32
-    logits_bf16: DeviceBuffer, // [decode_rows, vocab] BF16 (when sampling)
-    out_ids: DeviceBuffer, // [decode_rows] u32
+    // MTP + output + two-tier head rescore + qmmf split-K + sampling
+    mtp_e: DeviceBuffer,
+    mtp_h: DeviceBuffer,
+    mtp_cat: DeviceBuffer,
+    mtp_res: DeviceBuffer,
+    logits_f32: DeviceBuffer, // [decode_batch_rows, vocab] FP32
+    logits_bf16: DeviceBuffer, // [decode_batch_rows, vocab] BF16
+    head_part: DeviceBuffer, // [tiles, decode_batch_rows, kcov] u64
+    head_ids: DeviceBuffer, // [decode_batch_rows, kcov] u32
+    head_resc: DeviceBuffer, // [decode_batch_rows, kcov] f32
+    head_gath: DeviceBuffer, // [decode_batch_rows * kcov, dim] BF16
     qmmf_part: DeviceBuffer, // split-K scratch for qmmf.Lane
+    draw_scratch: DeviceBuffer, // sliced sample.Draws scratch
+    argmax_part: DeviceBuffer, // [decode_batch_rows * 32 * 12] B for 32-CTA parallel argmax+prob
+    dsa_pos_dev: DeviceBuffer, // [3 * max_lanes] i32 device pos0 tables for CUDA graphs
 
-    pub fn init(d: *const cuda.Driver, c: *const cfg.Config, context: usize) !Scratch {
-        const mr = prompt_rows;
-        const dr = decode_rows;
-        const max_inter = @max(c.hidden_dim, c.expert_hidden_dim * c.num_shared_experts);
-        const max_proj_n = @max(max_inter, @max(c.gdpKDim(), c.n_heads * c.head_dim));
-        const vocab_part = @as(usize, cuda.qmmf.splitK(c.vocab_size, c.dim)) * dr * c.vocab_size * 4;
-        const proj_part = 8 * mr * max_proj_n * 4;
-        // Cap indexer scores buffer at min(context, 65536) * mr or dynamically grow if context > 65536.
-        const sc_ctx = @min(context, 65536);
-
-        return .{
-            .max_rows = mr,
-            .context = sc_ctx,
-            .ids = try DeviceBuffer.alloc(d, mr * 4),
-            .streams = try DeviceBuffer.alloc(d, mr * c.num_residuals * c.dim * 2),
-            .normed = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .shortcut_normed = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .mixer_out = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .ffn_out = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .routed_out = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .gdp_q = try DeviceBuffer.alloc(d, mr * c.gdpQDim() * 2),
-            .gdp_k = try DeviceBuffer.alloc(d, mr * c.gdpKDim() * 2),
-            .gdp_v = try DeviceBuffer.alloc(d, mr * c.gdpVDim() * 2),
-            .gdp_q_c = try DeviceBuffer.alloc(d, mr * c.gdpQDim() * 2),
-            .gdp_k_c = try DeviceBuffer.alloc(d, mr * c.gdpKDim() * 2),
-            .gdp_v_c = try DeviceBuffer.alloc(d, mr * c.gdpVDim() * 2),
-            .gdp_gate = try DeviceBuffer.alloc(d, mr * c.gdpGateDim() * 2),
-            .gdp_decay = try DeviceBuffer.alloc(d, mr * c.gdp_v_heads * 2),
-            .gdp_beta = try DeviceBuffer.alloc(d, mr * c.gdp_v_heads * c.gdp_householder * 2),
-            .gdp_o = try DeviceBuffer.alloc(d, mr * c.gdpGateDim() * 2),
-            .gdp_onorm = try DeviceBuffer.alloc(d, mr * c.gdpGateDim() * 2),
-            .dsa_q = try DeviceBuffer.alloc(d, mr * c.n_heads * c.head_dim * 2),
-            .dsa_k = try DeviceBuffer.alloc(d, mr * c.head_dim * 2),
-            .dsa_v = try DeviceBuffer.alloc(d, mr * c.head_dim * 2),
-            .dsa_attn_out = try DeviceBuffer.alloc(d, mr * c.n_heads * c.head_dim * 2),
-            .dsa_idx_q_in = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .dsa_idx_q = try DeviceBuffer.alloc(d, mr * c.dsa_idx_heads * c.dsa_idx_dim * 2),
-            .dsa_idx_k_raw = try DeviceBuffer.alloc(d, mr * c.dsa_idx_dim * 2),
-            .dsa_idx_k = try DeviceBuffer.alloc(d, mr * c.dsa_idx_dim * 2),
-            .dsa_idx_w = try DeviceBuffer.alloc(d, mr * c.dsa_idx_heads * 2),
-            .dsa_scores = try DeviceBuffer.alloc(d, mr * sc_ctx * 4),
-            .dsa_topk = try DeviceBuffer.alloc(d, mr * c.dsa_topk * 4),
-            .mqa_part_out = try DeviceBuffer.alloc(d, mr * c.n_heads * mqa_splits * c.head_dim * 4),
-            .mqa_part_ml = try DeviceBuffer.alloc(d, mr * c.n_heads * mqa_splits * 2 * 4),
-            .ffn_inter = try DeviceBuffer.alloc(d, mr * max_inter * 2),
-            .router_logits = try DeviceBuffer.alloc(d, mr * c.num_experts * 4),
-            .top_idx = try DeviceBuffer.alloc(d, mr * c.top_k * 4),
-            .top_wt = try DeviceBuffer.alloc(d, mr * c.top_k * 4),
-            .latent_in = try DeviceBuffer.alloc(d, mr * c.expert_latent_dim * 2),
-            .moe_inter = try DeviceBuffer.alloc(d, mr * c.top_k * c.expert_hidden_dim * 2),
-            .moe_pair_out = try DeviceBuffer.alloc(d, mr * c.top_k * c.expert_latent_dim * 4),
-            .latent_out = try DeviceBuffer.alloc(d, mr * c.expert_latent_dim * 2),
-            .mtp_e = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .mtp_h = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .mtp_cat = try DeviceBuffer.alloc(d, mr * 2 * c.dim * 2),
-            .mtp_res = try DeviceBuffer.alloc(d, mr * c.dim * 2),
-            .logits_f32 = try DeviceBuffer.alloc(d, dr * c.vocab_size * 4),
-            .logits_bf16 = try DeviceBuffer.alloc(d, dr * c.vocab_size * 2),
-            .out_ids = try DeviceBuffer.alloc(d, dr * 4),
-            .qmmf_part = try DeviceBuffer.alloc(d, @max(proj_part, vocab_part)),
-        };
+    pub fn gdpProjWidth(c: *const cfg.Config) usize {
+        return c.gdpConvDim() + c.gdpGateDim() + c.gdp_v_heads + c.gdp_v_heads * c.gdp_householder;
     }
 
-    pub fn ensureScoreLen(sc: *Scratch, d: *const cuda.Driver, need_ctx: usize) !void {
-        if (need_ctx <= sc.context) return;
-        const next_ctx = @max(need_ctx, sc.context * 2);
-        const fresh = try DeviceBuffer.alloc(d, sc.max_rows * next_ctx * 4);
+    pub fn init(d: *const cuda.Driver, c: *const cfg.Config, context: usize) !Scratch {
+        const r = prompt_rows;
+        const dr = decode_batch_rows;
+        const init_sc = @min(context, @max(c.dsa_topk * 2, 4096));
+        const q_dim = c.n_heads * c.head_dim;
+        const kv_dim = c.n_kv_heads * c.head_dim;
+        const idx_q_dim = c.dsa_idx_heads * c.dsa_idx_dim;
+        const gdp_pw = gdpProjWidth(c);
+        const tiles = (c.vocab_size + kern.head_tile - 1) / kern.head_tile;
+
+        // Split-K only fires for m < 256 (m >= 256 uses fused in-block reduction).
+        const max_sk_n = @max(c.hidden_dim, @max(c.dim, @max(q_dim + 2 * kv_dim, c.expert_hidden_dim * c.num_shared_experts)));
+        const qmmf_part_b: usize = @as(usize, 8) * @as(usize, @min(r, 256)) * max_sk_n * 4;
+
+        var sc: Scratch = undefined;
+        sc.max_rows = r;
+        sc.score_len = init_sc;
+        sc.ids = try DeviceBuffer.alloc(d, r * 4);
+        errdefer sc.ids.free();
+        sc.streams = try DeviceBuffer.alloc(d, r * c.num_residuals * c.dim * 2);
+        errdefer sc.streams.free();
+        sc.normed = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.normed.free();
+        sc.shortcut_normed = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.shortcut_normed.free();
+        sc.mixer_out = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.mixer_out.free();
+        sc.ffn_inter = try DeviceBuffer.alloc(d, r * @max(c.hidden_dim, c.expert_hidden_dim * c.num_shared_experts) * 2);
+        errdefer sc.ffn_inter.free();
+        sc.ffn_out = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.ffn_out.free();
+        sc.routed_out = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.routed_out.free();
+
+        sc.gdp_proj = try DeviceBuffer.alloc(d, r * gdp_pw * 2);
+        errdefer sc.gdp_proj.free();
+        sc.gdp_qn = try DeviceBuffer.alloc(d, r * c.gdpQDim() * 4);
+        errdefer sc.gdp_qn.free();
+        sc.gdp_kn = try DeviceBuffer.alloc(d, r * c.gdpKDim() * 4);
+        errdefer sc.gdp_kn.free();
+        sc.gdp_vn = try DeviceBuffer.alloc(d, r * c.gdpVDim() * 4);
+        errdefer sc.gdp_vn.free();
+        sc.gdp_ab = try DeviceBuffer.alloc(d, r * c.gdp_v_heads * 4 * 4);
+        errdefer sc.gdp_ab.free();
+        sc.gdp_o = try DeviceBuffer.alloc(d, r * c.gdpGateDim() * 2);
+        errdefer sc.gdp_o.free();
+        sc.gdp_onorm = try DeviceBuffer.alloc(d, r * c.gdpGateDim() * 2);
+        errdefer sc.gdp_onorm.free();
+
+        sc.dsa_qkv = try DeviceBuffer.alloc(d, r * (q_dim + 2 * kv_dim) * 2);
+        errdefer sc.dsa_qkv.free();
+        sc.dsa_idx_kw = try DeviceBuffer.alloc(d, r * (c.dsa_idx_dim + c.dsa_idx_heads) * 2);
+        errdefer sc.dsa_idx_kw.free();
+        sc.dsa_idx_k = try DeviceBuffer.alloc(d, r * c.dsa_idx_dim * 2);
+        errdefer sc.dsa_idx_k.free();
+        sc.dsa_idx_q_in = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.dsa_idx_q_in.free();
+        sc.dsa_idx_q = try DeviceBuffer.alloc(d, r * idx_q_dim * 2);
+        errdefer sc.dsa_idx_q.free();
+        sc.dsa_scores = try DeviceBuffer.alloc(d, dsa_sub_rows * init_sc * 4);
+        errdefer sc.dsa_scores.free();
+        sc.dsa_topk = try DeviceBuffer.alloc(d, dsa_sub_rows * c.dsa_topk * 4);
+        errdefer sc.dsa_topk.free();
+        sc.mqa_part_out = try DeviceBuffer.alloc(d, dr * c.n_heads * mqa_splits * c.head_dim * 4);
+        errdefer sc.mqa_part_out.free();
+        sc.mqa_part_ml = try DeviceBuffer.alloc(d, dr * c.n_heads * mqa_splits * 2 * 4);
+        errdefer sc.mqa_part_ml.free();
+        sc.dsa_attn_out = try DeviceBuffer.alloc(d, r * q_dim * 2);
+        errdefer sc.dsa_attn_out.free();
+
+        sc.router_logits = try DeviceBuffer.alloc(d, r * c.num_experts * 4);
+        errdefer sc.router_logits.free();
+        sc.top_idx = try DeviceBuffer.alloc(d, r * c.top_k * 4);
+        errdefer sc.top_idx.free();
+        sc.top_wt = try DeviceBuffer.alloc(d, r * c.top_k * 4);
+        errdefer sc.top_wt.free();
+        sc.moe_members = try DeviceBuffer.alloc(d, r * c.top_k * 4);
+        errdefer sc.moe_members.free();
+        sc.moe_items = try DeviceBuffer.alloc(d, (r * c.top_k + c.num_experts) * 3 * 4);
+        errdefer sc.moe_items.free();
+        sc.moe_counts = try DeviceBuffer.alloc(d, 8);
+        errdefer sc.moe_counts.free();
+        sc.latent_in = try DeviceBuffer.alloc(d, r * c.expert_latent_dim * 2);
+        errdefer sc.latent_in.free();
+        sc.moe_inter = try DeviceBuffer.alloc(d, r * c.top_k * c.expert_hidden_dim * 2);
+        errdefer sc.moe_inter.free();
+        sc.moe_pair_out = try DeviceBuffer.alloc(d, r * c.top_k * c.expert_latent_dim * 4);
+        errdefer sc.moe_pair_out.free();
+        sc.latent_out = try DeviceBuffer.alloc(d, r * c.expert_latent_dim * 2);
+        errdefer sc.latent_out.free();
+
+        sc.mtp_e = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.mtp_e.free();
+        sc.mtp_h = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.mtp_h.free();
+        sc.mtp_cat = try DeviceBuffer.alloc(d, r * 2 * c.dim * 2);
+        errdefer sc.mtp_cat.free();
+        sc.mtp_res = try DeviceBuffer.alloc(d, r * c.dim * 2);
+        errdefer sc.mtp_res.free();
+        sc.logits_f32 = try DeviceBuffer.alloc(d, dr * c.vocab_size * 4);
+        errdefer sc.logits_f32.free();
+        sc.logits_bf16 = try DeviceBuffer.alloc(d, dr * c.vocab_size * 2);
+        errdefer sc.logits_bf16.free();
+        sc.head_part = try DeviceBuffer.alloc(d, tiles * dr * kern.head_kcov * 8);
+        errdefer sc.head_part.free();
+        sc.head_ids = try DeviceBuffer.alloc(d, dr * kern.head_kcov * 4);
+        errdefer sc.head_ids.free();
+        sc.head_resc = try DeviceBuffer.alloc(d, dr * kern.head_kcov * 4);
+        errdefer sc.head_resc.free();
+        sc.head_gath = try DeviceBuffer.alloc(d, dr * kern.head_kcov * c.dim * 2);
+        errdefer sc.head_gath.free();
+        sc.qmmf_part = try DeviceBuffer.alloc(d, qmmf_part_b);
+        errdefer sc.qmmf_part.free();
+        sc.draw_scratch = try DeviceBuffer.alloc(d, dr * cuda.sample.Draws.row_scratch);
+        errdefer sc.draw_scratch.free();
+        sc.argmax_part = try DeviceBuffer.alloc(d, dr * 32 * 12);
+        errdefer sc.argmax_part.free();
+        sc.dsa_pos_dev = try DeviceBuffer.alloc(d, 3 * kern.max_lanes * 4);
+        errdefer sc.dsa_pos_dev.free();
+        return sc;
+    }
+
+    pub fn ensureScoreLen(sc: *Scratch, d: *const cuda.Driver, need: usize) !void {
+        if (need <= sc.score_len) return;
+        const new_len = @max(need, sc.score_len * 2);
+        const nb = try DeviceBuffer.alloc(d, dsa_sub_rows * new_len * 4);
         sc.dsa_scores.free();
-        sc.dsa_scores = fresh;
-        sc.context = next_ctx;
+        sc.dsa_scores = nb;
+        sc.score_len = new_len;
     }
 
     pub fn deinit(sc: *Scratch) void {
-        const bufs = [_]*DeviceBuffer{
-            &sc.ids,          &sc.streams,        &sc.normed,        &sc.shortcut_normed,
-            &sc.mixer_out,    &sc.ffn_out,        &sc.routed_out,    &sc.gdp_q,
-            &sc.gdp_k,        &sc.gdp_v,          &sc.gdp_q_c,       &sc.gdp_k_c,
-            &sc.gdp_v_c,      &sc.gdp_gate,       &sc.gdp_decay,     &sc.gdp_beta,
-            &sc.gdp_o,        &sc.gdp_onorm,      &sc.dsa_q,         &sc.dsa_k,
-            &sc.dsa_v,        &sc.dsa_attn_out,   &sc.dsa_idx_q_in,  &sc.dsa_idx_q,
-            &sc.dsa_idx_k_raw, &sc.dsa_idx_k,     &sc.dsa_idx_w,     &sc.dsa_scores,
-            &sc.dsa_topk,     &sc.mqa_part_out,   &sc.mqa_part_ml,   &sc.ffn_inter,
-            &sc.router_logits, &sc.top_idx,       &sc.top_wt,        &sc.latent_in,
-            &sc.moe_inter,    &sc.moe_pair_out,   &sc.latent_out,    &sc.mtp_e,
-            &sc.mtp_h,        &sc.mtp_cat,        &sc.mtp_res,       &sc.logits_f32,
-            &sc.logits_bf16,  &sc.out_ids,        &sc.qmmf_part,
-        };
-        for (bufs) |b| b.free();
+        sc.dsa_pos_dev.free();
+        sc.argmax_part.free();
+        sc.draw_scratch.free();
+        sc.qmmf_part.free();
+        sc.head_gath.free();
+        sc.head_resc.free();
+        sc.head_ids.free();
+        sc.head_part.free();
+        sc.logits_bf16.free();
+        sc.logits_f32.free();
+        sc.mtp_res.free();
+        sc.mtp_cat.free();
+        sc.mtp_h.free();
+        sc.mtp_e.free();
+        sc.latent_out.free();
+        sc.moe_pair_out.free();
+        sc.moe_inter.free();
+        sc.latent_in.free();
+        sc.moe_counts.free();
+        sc.moe_items.free();
+        sc.moe_members.free();
+        sc.top_wt.free();
+        sc.top_idx.free();
+        sc.router_logits.free();
+        sc.dsa_attn_out.free();
+        sc.mqa_part_ml.free();
+        sc.mqa_part_out.free();
+        sc.dsa_topk.free();
+        sc.dsa_scores.free();
+        sc.dsa_idx_q.free();
+        sc.dsa_idx_q_in.free();
+        sc.dsa_idx_k.free();
+        sc.dsa_idx_kw.free();
+        sc.dsa_qkv.free();
+        sc.gdp_onorm.free();
+        sc.gdp_o.free();
+        sc.gdp_ab.free();
+        sc.gdp_vn.free();
+        sc.gdp_kn.free();
+        sc.gdp_qn.free();
+        sc.gdp_proj.free();
+        sc.routed_out.free();
+        sc.ffn_out.free();
+        sc.ffn_inter.free();
+        sc.mixer_out.free();
+        sc.shortcut_normed.free();
+        sc.normed.free();
+        sc.streams.free();
+        sc.ids.free();
     }
 };
