@@ -15,6 +15,8 @@ pub const PreparedImage = struct {
     pieces: []const Piece = &.{},
     /// Pixel size of the tower input the image was resized to; set by every family with an OCR reader.
     frame: ?Size = null,
+    /// With `Vision.rows`: the merged token columns per row (`rows = tokens / cols`); 0: no row grid.
+    cols: u32 = 0,
 };
 
 /// An image's pixel size.
@@ -35,6 +37,8 @@ pub const Vision = struct {
     part_type: []const u8 = "image_url", // the content part type the template reads: OpenAI's, or "image" (most HF ones)
     /// Tokens the server writes around each image's rows (Nemotron Omni's <img> and </img>); null: the template's own.
     wrap: ?[2]u32 = null,
+    /// Row layout of an image's tokens: when set, each placeholder expands to a grid with row markers.
+    rows: ?RowMarkers = null,
     /// Image tokens one request may hold in all, and images.
     image_tokens: u32,
     max_images: u32,
@@ -42,6 +46,9 @@ pub const Vision = struct {
     video: ?VideoOffer = null,
     /// The engine's words for a prepare error the server cannot word (a decoder library it lacks); null: the server's.
     explain: ?*const fn (err: anyerror) ?[]const u8 = null,
+
+    /// Row markers a family writes after each grid row of an image: a break after each row but the last, then the end.
+    pub const RowMarkers = struct { break_token: u32, end_token: u32 };
 };
 
 /// A video's facts as the server's decoder reads them, and its frames on request.

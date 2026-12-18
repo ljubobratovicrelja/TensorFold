@@ -16,6 +16,7 @@ pub const Options = struct {
     reasoning_effort: ?[]const u8 = "high",
     tools: V = .null,
     response_format: V = .null,
+    images: bool = false,
 };
 
 const Out = struct {
@@ -35,6 +36,16 @@ fn strOf(v: ?V) ?[]const u8 {
     return if (v) |x| (if (x == .string) x.string else null) else null;
 }
 
+/// The URL an image part holds: `image_url` as an object with a non-empty url string (images.parts' shape).
+fn imageUrl(part: V) ![]const u8 {
+    const field = part.object.get("image_url") orelse return error.BadContent;
+    if (field != .object) return error.BadContent;
+    const url = field.object.get("url") orelse return error.BadContent;
+    if (url != .string or url.string.len == 0) return error.BadContent;
+    return url.string;
+}
+
+/// A message's content as text, for roles that cannot hold images; image and unknown parts are refused.
 fn contentText(a: A, v: ?V) ![]const u8 {
     const val = v orelse return "";
     return switch (val) {
@@ -47,14 +58,68 @@ fn contentText(a: A, v: ?V) ![]const u8 {
                 const kind = strOf(part.object.get("type")) orelse "";
                 if (std.mem.eql(u8, kind, "text")) {
                     try buf.appendSlice(a, strOf(part.object.get("text")) orelse "");
-                } else if (std.mem.eql(u8, kind, "image_url") or std.mem.eql(u8, kind, "image")) {
-                    return error.UnsupportedVision;
-                }
+                } else return error.BadContent;
             }
             break :blk buf.items;
         },
         else => error.BadContent,
     };
+}
+
+const UserPart = union(enum) { text: []const u8, image };
+
+/// A user message's content parts in order, validating every part and its image URL.
+fn userParts(a: A, arr: []const V, images: bool) ![]const UserPart {
+    const parts = try a.alloc(UserPart, arr.len);
+    var any_image = false;
+    for (arr, parts) |part, *dst| {
+        if (part != .object) return error.BadContent;
+        const kind = strOf(part.object.get("type")) orelse "";
+        if (std.mem.eql(u8, kind, "text")) {
+            dst.* = .{ .text = strOf(part.object.get("text")) orelse "" };
+        } else if (std.mem.eql(u8, kind, "image_url")) {
+            _ = try imageUrl(part);
+            dst.* = .image;
+            any_image = true;
+        } else return error.BadContent;
+    }
+    if (any_image and !images) return error.UnsupportedVision;
+    return parts;
+}
+
+/// A user message's content: string text, or parts with image placeholders; mistral-common's image-first rule.
+fn userContent(out: *Out, a: A, v: ?V, images: bool) !void {
+    const val = v orelse return;
+    switch (val) {
+        .null => {},
+        .string => |s| try out.plain(s, true),
+        .array => |arr| {
+            const parts = try userParts(a, arr, images);
+            var last_image = false;
+            var earlier_text = true;
+            if (parts.len > 0) {
+                switch (parts[parts.len - 1]) {
+                    .image => last_image = true,
+                    .text => {},
+                }
+                for (parts[0 .. parts.len - 1]) |p| switch (p) {
+                    .image => earlier_text = false,
+                    .text => {},
+                };
+            }
+            if (last_image and earlier_text) {
+                try out.control("[IMG]");
+                for (parts[0 .. parts.len - 1]) |p| switch (p) {
+                    .text => |t| try out.plain(t, true),
+                    .image => unreachable,
+                };
+            } else for (parts) |p| switch (p) {
+                .text => |t| try out.plain(t, true),
+                .image => try out.control("[IMG]"),
+            };
+        },
+        else => return error.BadContent,
+    }
 }
 
 /// Format model settings JSON matching mistral-common V15 (top-level keys sorted, Python default ", " / ": ").
@@ -153,9 +218,8 @@ pub fn render(a: A, messages: V, opts: Options) ![]const Segment {
                     try out.control("[/MODEL_SETTINGS]");
                 }
             }
-            const text = try contentText(a, msg.object.get("content"));
             try out.control("[INST]");
-            try out.plain(text, true);
+            try userContent(&out, a, msg.object.get("content"), opts.images);
             try out.control("[/INST]");
         } else if (std.mem.eql(u8, role, "assistant")) {
             const reasoning = strOf(msg.object.get("reasoning_content")) orelse strOf(msg.object.get("reasoning"));
@@ -221,4 +285,72 @@ test "mistral v15 renders system, tools, model settings, inst, think and tool ca
         saw_user = true;
     };
     try t.expect(saw_user);
+}
+
+test "mistral vision: a trailing image renders before the text, and image-first text matches image-last text" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text_img = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]
+    )).ok;
+    const img_text = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"hi"}]}]
+    )).ok;
+    const opts: Options = .{ .thinking = false, .images = true };
+    const segs1 = try render(a, text_img, opts);
+    const segs2 = try render(a, img_text, opts);
+    try t.expectEqual(segs1.len, segs2.len);
+    for (segs1, segs2) |s1, s2| try t.expectEqualStrings(s1.text, s2.text);
+    try t.expectEqualStrings("<s>", segs1[0].text);
+    try t.expectEqualStrings("[INST]", segs1[1].text);
+    try t.expectEqualStrings("[IMG]", segs1[2].text);
+    try t.expect(segs1[2].allow_special and !segs1[2].request);
+    try t.expectEqualStrings("hi", segs1[3].text);
+    try t.expect(segs1[3].request and !segs1[3].allow_special);
+    try t.expectEqualStrings("[/INST]", segs1[4].text);
+}
+
+test "mistral vision: image parts are refused outside user messages, without images or with unknown parts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}";
+    const sys = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"system\",\"content\":[{s}]}}]", .{img}))).ok;
+    try t.expectError(error.BadContent, render(a, sys, .{ .images = true }));
+    const assistant = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"assistant\",\"content\":[{s}]}}]", .{img}))).ok;
+    try t.expectError(error.BadContent, render(a, assistant, .{ .images = true }));
+    const tool = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"tool\",\"content\":[{s}]}}]", .{img}))).ok;
+    try t.expectError(error.BadContent, render(a, tool, .{ .images = true }));
+    const user = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"user\",\"content\":[{s}]}}]", .{img}))).ok;
+    try t.expectError(error.UnsupportedVision, render(a, user, .{ .thinking = false }));
+    const video = (try json.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,YQ==\"}}]}]")).ok;
+    try t.expectError(error.BadContent, render(a, video, .{ .thinking = false, .images = true }));
+    const bad = (try json.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"\"}}]}]")).ok;
+    try t.expectError(error.BadContent, render(a, bad, .{ .thinking = false, .images = true }));
+}
+
+test "mistral vision: only image_url objects are image parts, and a middle image keeps its order" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const str_url = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"image_url","image_url":"data:image/png;base64,AA=="}]}]
+    )).ok;
+    const typed = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"image","image_url":{"url":"data:image/png;base64,AA=="}}]}]
+    )).ok;
+    const opts: Options = .{ .thinking = false, .images = true };
+    try t.expectError(error.BadContent, render(a, str_url, opts));
+    try t.expectError(error.BadContent, render(a, typed, opts));
+    const middle = (try json.parse(a,
+        \\[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"b"}]}]
+    )).ok;
+    const segs = try render(a, middle, opts);
+    try t.expectEqualStrings("a", segs[2].text);
+    try t.expectEqualStrings("[IMG]", segs[3].text);
+    try t.expectEqualStrings("b", segs[4].text);
 }

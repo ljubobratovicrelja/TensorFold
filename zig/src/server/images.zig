@@ -246,9 +246,16 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
             k += 1;
         } else if (t == v.image_token) {
             const img = prepared[k];
+            const image_no = k;
             k += 1;
+            if (v.rows != null) {
+                if (img.cols == 0) return cx.fail(.server, "image {d}: the image family set no token columns for its row layout", .{image_no + 1});
+                if (img.tokens % img.cols != 0) return cx.fail(.server, "image {d}: the image's {d} tokens do not fill rows of {d} columns", .{ image_no + 1, img.tokens, img.cols });
+                if (@as(u64, img.tokens) != @as(u64, img.gh / 2) * @as(u64, img.gw / 2)) return cx.fail(.server, "image {d}: the image family wrote {d} tokens for a {d}x{d} patch grid", .{ image_no + 1, img.tokens, img.gh, img.gw });
+            }
             if (v.wrap) |w| try both(cx.a, &out_ids, &key, w[0]);
-            try placeImage(cx.a, &out_ids, &key, &imgs, t, img, v.wrap != null or (src > 0 and image_key.isMarker(v, ids[src - 1])));
+            const named = v.wrap != null or (src > 0 and image_key.isMarker(v, ids[src - 1]));
+            if (v.rows) |rm| try placeImage(cx.a, &out_ids, &key, &imgs, t, img, named, rm) else try placeImage(cx.a, &out_ids, &key, &imgs, t, img, named, null);
             if (v.wrap) |w| { // the server's own wrapper closes the image: its word carries the identity's other half
                 try out_ids.append(cx.a, w[1]);
                 try key.append(cx.a, image_key.close(img.hash));
@@ -266,7 +273,7 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
                 if (clip.labels.len == 0 and o.time_first != null) try appendTime(cx, text, &out_ids, &key, secs, true);
                 try out_ids.append(cx.a, o.group_open);
                 try key.append(cx.a, o.group_open);
-                try placeImage(cx.a, &out_ids, &key, &imgs, o.time_first orelse v.image_token, g, true);
+                try placeImage(cx.a, &out_ids, &key, &imgs, o.time_first orelse v.image_token, g, true, null);
                 try out_ids.append(cx.a, o.group_close);
                 try key.append(cx.a, image_key.close(g.hash));
                 if (clip.labels.len > 0) continue;
@@ -298,13 +305,16 @@ pub fn both(a: std.mem.Allocator, ids: *std.ArrayList(u32), key: *std.ArrayList(
     try key.append(a, t);
 }
 
-/// Appends one image's rows, its engine entry and its cache words; `named`: the word before them is its marker's.
-fn placeImage(a: std.mem.Allocator, ids: *std.ArrayList(u32), key: *std.ArrayList(u32), imgs: *std.ArrayList(api.Image), token: u32, img: api.PreparedImage, named: bool) !void {
+/// Appends one image's rows (grid with `rm` markers), its engine entry and cache words; `named`: its marker precedes.
+fn placeImage(a: std.mem.Allocator, ids: *std.ArrayList(u32), key: *std.ArrayList(u32), imgs: *std.ArrayList(api.Image), token: u32, img: api.PreparedImage, named: bool, rm: ?api.Vision.RowMarkers) !void {
     if (named) key.items[key.items.len - 1] = image_key.open(img.hash);
     try imgs.append(a, .{ .pixels = img.pixels, .gh = img.gh, .gw = img.gw, .at = @intCast(ids.items.len), .tokens = img.tokens, .content_size = img.content_size, .hash = img.hash });
     for (0..img.tokens) |j| {
         try ids.append(a, token);
         try key.append(a, image_key.row(img.hash, j));
+        if (rm) |r| {
+            if ((j + 1) % img.cols == 0) try both(a, ids, key, if (j + 1 == img.tokens) r.end_token else r.break_token);
+        }
     }
 }
 
