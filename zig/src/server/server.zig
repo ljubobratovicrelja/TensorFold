@@ -278,7 +278,11 @@ pub const Server = struct {
 
     /// The effort the template hears: the request's name, or this server's default.
     pub fn effortFor(srv: *const Server, explicit: ?[]const u8) ?[]const u8 {
-        const e = explicit orelse srv.config.reasoning_effort orelse (if (srv.text.vtable.format == .kimi) "max" else return null);
+        const e = explicit orelse srv.config.reasoning_effort orelse switch (srv.text.vtable.format) {
+            .kimi => "max",
+            .mistral => "high",
+            .template => return null,
+        };
         return fields.coerceEffort(e, srv.effort_levels);
     }
 

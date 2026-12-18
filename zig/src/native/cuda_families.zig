@@ -11,11 +11,12 @@ const kolibri1 = @import("kolibri1");
 const gemma4 = @import("gemma4_cuda");
 const spark25 = @import("spark25");
 const dory = @import("dory");
+const nemochonk = @import("nemochonk");
 const qwen3 = @import("qwen3_cuda");
 const cuda_alias = @import("cuda_alias.zig");
 
 /// CUDA families provide metadata, open their lane backend and explain their refusals.
-pub const registry = .{ nemotron.native, nemotron.omni, glm.native, minimax.native, qwen35.native, qwen35.native_moe, flashnext.native, kolibri1.native, gemma4.native, gemma4.native31, spark25.native, dory.native, @import("dots_mocr_cuda").native, @import("lfm2_moe_cuda").native };
+pub const registry = .{ nemotron.native, nemotron.omni, glm.native, minimax.native, qwen35.native, qwen35.native_moe, flashnext.native, kolibri1.native, gemma4.native, gemma4.native31, spark25.native, dory.native, nemochonk.native, @import("dots_mocr_cuda").native, @import("lfm2_moe_cuda").native };
 /// Whether a registered family declares `tag` as its own `model_type`: that family's row, never another's alias.
 pub fn owned(tag: []const u8) bool {
     inline for (registry) |F| if (std.mem.eql(u8, F.model_type, tag)) return true;
