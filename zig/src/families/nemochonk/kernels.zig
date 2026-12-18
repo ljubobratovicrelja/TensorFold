@@ -84,10 +84,12 @@ pub const Kernels = struct {
     // Tensor Core multi-lane DSA
     fn_layernorm: Function,
     fn_kv_idx_write_lanes: Function,
+    fn_kv_idx_write_lanes_fp8: Function,
     fn_dsa_indexer_tc: Function,
     fn_dsa_indexer_lanes: Function,
     fn_dsa_topk_lanes: Function,
     fn_dsa_mqa_tc_lanes: Function,
+    fn_dsa_mqa_tc_lanes_fp8: Function,
     fn_sparse_mqa_merge: Function,
 
     // Grouped Tensor Core MXFP4 MoE
@@ -171,10 +173,12 @@ pub const Kernels = struct {
             .fn_gdp_onorm_gate = try mod_gdp.function("nemochonk_gdp_onorm_gate"),
             .fn_layernorm = try mod_dsa.function("nemochonk_layernorm"),
             .fn_kv_idx_write_lanes = try mod_dsa.function("nemochonk_kv_idx_write_lanes"),
+            .fn_kv_idx_write_lanes_fp8 = try mod_dsa.function("nemochonk_kv_idx_write_lanes_fp8"),
             .fn_dsa_indexer_tc = try mod_dsa.function("nemochonk_dsa_indexer_tc"),
             .fn_dsa_indexer_lanes = try mod_dsa.function("nemochonk_dsa_indexer_lanes"),
             .fn_dsa_topk_lanes = try mod_dsa.function("nemochonk_dsa_topk_lanes"),
             .fn_dsa_mqa_tc_lanes = try mod_dsa.function("nemochonk_dsa_mqa_tc_lanes"),
+            .fn_dsa_mqa_tc_lanes_fp8 = try mod_dsa.function("nemochonk_dsa_mqa_tc_lanes_fp8"),
             .fn_sparse_mqa_merge = try mod_dsa.function("nemochonk_sparse_mqa_merge"),
             .fn_route_topk = try mod_moe.function("nemochonk_route_sigmoid_topk"),
             .fn_moe_pack_mxfp4 = try mod_moe.function("nemochonk_moe_pack_mxfp4"),
@@ -484,7 +488,7 @@ pub const Kernels = struct {
         try launch.launch(k.fn_layernorm, .{ .grid = .{ .x = @intCast(r) }, .block = .{ .x = 256 } }, s, &a);
     }
 
-    pub fn kvIdxWriteLanes(k: *const Kernels, s: Stream, qkv: u64, idx_k: u64, q_dim: usize, qkv_stride: usize, d_kv: usize, d_idx: usize, max_rows: usize, dl: DsaLanes) !void {
+    pub fn kvIdxWriteLanes(k: *const Kernels, s: Stream, qkv: u64, idx_k: u64, q_dim: usize, qkv_stride: usize, d_kv: usize, d_idx: usize, max_rows: usize, dl: DsaLanes, kv8: bool) !void {
         var a: launch.Args = .{};
         a.add(qkv);
         a.add(idx_k);
@@ -493,7 +497,8 @@ pub const Kernels = struct {
         a.add(@as(i32, @intCast(d_kv)));
         a.add(@as(i32, @intCast(d_idx)));
         a.add(dl);
-        try launch.launch(k.fn_kv_idx_write_lanes, .{ .grid = .{ .x = cdiv(@max(d_kv, d_idx), 256), .y = @intCast(max_rows), .z = @intCast(dl.n) }, .block = .{ .x = 256 } }, s, &a);
+        const f = if (kv8) k.fn_kv_idx_write_lanes_fp8 else k.fn_kv_idx_write_lanes;
+        try launch.launch(f, .{ .grid = .{ .x = cdiv(@max(d_kv, d_idx), 256), .y = @intCast(max_rows), .z = @intCast(dl.n) }, .block = .{ .x = 256 } }, s, &a);
     }
 
     pub fn dsaIndexerTc(k: *const Kernels, s: Stream, q_idx: u64, w_buf: u64, w_off: usize, w_stride: usize, idx_c: u64, scores: u64, r: usize, pos0: usize, h_idx: usize, max_len: usize) !void {
@@ -534,7 +539,7 @@ pub const Kernels = struct {
         try launch.launch(k.fn_dsa_topk_lanes, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(dl.n) }, .block = .{ .x = 256 } }, s, &a);
     }
 
-    pub fn dsaMqaTcLanes(k: *const Kernels, s: Stream, q_buf: u64, q_stride: usize, topk_idx: u64, part_o: u64, part_ml: u64, out_bf16: u64, total_rows: usize, max_rows: usize, n_heads: usize, topk: usize, n_splits: usize, dl: DsaLanes) !void {
+    pub fn dsaMqaTcLanes(k: *const Kernels, s: Stream, q_buf: u64, q_stride: usize, topk_idx: u64, part_o: u64, part_ml: u64, out_bf16: u64, total_rows: usize, max_rows: usize, n_heads: usize, topk: usize, n_splits: usize, dl: DsaLanes, kv8: bool) !void {
         var a: launch.Args = .{};
         a.add(q_buf);
         a.add(@as(i32, @intCast(q_stride)));
@@ -546,7 +551,8 @@ pub const Kernels = struct {
         a.add(@as(i32, @intCast(topk)));
         a.add(@as(i32, @intCast(n_splits)));
         a.add(dl);
-        try launch.launch(k.fn_dsa_mqa_tc_lanes, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(n_splits), .z = @intCast(dl.n) }, .block = .{ .x = 128 } }, s, &a);
+        const f = if (kv8) k.fn_dsa_mqa_tc_lanes_fp8 else k.fn_dsa_mqa_tc_lanes;
+        try launch.launch(f, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(n_splits), .z = @intCast(dl.n) }, .block = .{ .x = 128 } }, s, &a);
         if (n_splits > 1) {
             var b: launch.Args = .{};
             b.add(part_o);

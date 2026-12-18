@@ -12,13 +12,15 @@ const DeviceBuffer = cuda.DeviceBuffer;
 pub const Saved = struct {
     at: u32,
     has_mtp: bool,
+    kv8: bool = false,
     buf: DeviceBuffer,
 };
 
 /// Exact byte size of a NemoChonk prefix snapshot at `at` prompt tokens.
-pub fn bytes(c: *const cfg.Config, at: usize, has_mtp: bool) u64 {
+pub fn bytes(c: *const cfg.Config, at: usize, has_mtp: bool, kv8: bool) u64 {
     if (at == 0) return 0;
-    const kv_row = (2 * c.head_dim + c.dsa_idx_dim) * 2;
+    const kv_elem: u64 = if (kv8) 1 else 2;
+    const kv_row = 2 * c.head_dim * kv_elem + c.dsa_idx_dim * 2;
     const trunk_kv = @as(u64, c.n_dsa) * at * kv_row;
     const gdp_ssm = @as(u64, c.n_gdp) * c.gdp_v_heads * c.gdp_v_dim * c.gdp_qk_dim * 4;
     const gdp_conv = @as(u64, c.n_gdp) * (c.gdp_conv_kernel - 1) * c.gdpConvDim() * 2;
@@ -27,7 +29,8 @@ pub fn bytes(c: *const cfg.Config, at: usize, has_mtp: bool) u64 {
 }
 
 fn transfer(d: *const Driver, s: Stream, sl: *const st.Slot, c: *const cfg.Config, buf_ptr: u64, at: usize, has_mtp: bool, to_buf: bool) !void {
-    const kv_len = at * c.head_dim * 2;
+    const kv_elem: usize = if (sl.kv8) 1 else 2;
+    const kv_len = at * c.head_dim * kv_elem;
     const idx_len = at * c.dsa_idx_dim * 2;
     var off: usize = 0;
 
@@ -59,7 +62,7 @@ fn transfer(d: *const Driver, s: Stream, sl: *const st.Slot, c: *const cfg.Confi
         try copy(d, s, sl.last_hidden.ptr, buf_ptr + off, h_bytes, to_buf);
         off += h_bytes;
         if (at > 1) {
-            const mtp_kv = (at - 1) * c.head_dim * 2;
+            const mtp_kv = (at - 1) * c.head_dim * kv_elem;
             const mtp_idx = (at - 1) * c.dsa_idx_dim * 2;
             try copy(d, s, sl.kCacheLayer(c.n_dsa, c.head_dim), buf_ptr + off, mtp_kv, to_buf);
             off += mtp_kv;
@@ -69,22 +72,22 @@ fn transfer(d: *const Driver, s: Stream, sl: *const st.Slot, c: *const cfg.Confi
             off += mtp_idx;
         }
     }
-    std.debug.assert(off == bytes(c, at, has_mtp));
+    std.debug.assert(off == bytes(c, at, has_mtp, sl.kv8));
 }
 
 pub fn save(gpa: Allocator, d: *const Driver, s: Stream, sl: *const st.Slot, c: *const cfg.Config, at: usize, has_mtp: bool) !*Saved {
     if (at == 0 or at > sl.context) return error.InvalidSnapPosition;
-    const total = bytes(c, at, has_mtp);
+    const total = bytes(c, at, has_mtp, sl.kv8);
     var buf = try DeviceBuffer.alloc(d, @intCast(total));
     errdefer buf.free();
     try transfer(d, s, sl, c, buf.ptr, at, has_mtp, true);
     const saved = try gpa.create(Saved);
-    saved.* = .{ .at = @intCast(at), .has_mtp = has_mtp, .buf = buf };
+    saved.* = .{ .at = @intCast(at), .has_mtp = has_mtp, .kv8 = sl.kv8, .buf = buf };
     return saved;
 }
 
 pub fn restore(d: *const Driver, s: Stream, sl: *const st.Slot, c: *const cfg.Config, saved: *const Saved) !void {
-    if (saved.at == 0 or saved.at >= sl.context) return error.InvalidSnapPosition;
+    if (saved.at == 0 or saved.at >= sl.context or saved.kv8 != sl.kv8) return error.InvalidSnapPosition;
     try transfer(d, s, sl, c, saved.buf.ptr, saved.at, saved.has_mtp, false);
 }
 
@@ -98,11 +101,11 @@ test "nemochonk snapshot bytes match exact DSA KV + GDP state + MTP layout" {
     const t = std.testing;
     var c = try cfg.parse(t.allocator, cfg.nano_fixture);
     defer c.deinit(t.allocator);
-    try t.expectEqual(@as(u64, 0), bytes(&c, 0, true));
+    try t.expectEqual(@as(u64, 0), bytes(&c, 0, true, false));
     // At 16384 tokens: 8*16384*1280 + 32*(24*64*128*4 + 3*16896*2) + 3072*2 + 16383*1280
-    const b16k = bytes(&c, 16384, true);
+    const b16k = bytes(&c, 16384, true, false);
     const expected: u64 = 8 * 16384 * 1280 + 32 * (24 * 64 * 128 * 4 + 3 * 16896 * 2) + 3072 * 2 + 16383 * 1280;
     try t.expectEqual(expected, b16k);
     // Without MTP: drops hidden + 1 KV layer
-    try t.expectEqual(expected - (3072 * 2 + 16383 * 1280), bytes(&c, 16384, false));
+    try t.expectEqual(expected - (3072 * 2 + 16383 * 1280), bytes(&c, 16384, false, false));
 }

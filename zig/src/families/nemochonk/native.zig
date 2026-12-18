@@ -30,6 +30,7 @@ pub const Options = struct {
     lanes_fixed: bool = false,
     room: ?Room = null,
     vision: ?vision.Limits = null,
+    kv8: bool = false,
 };
 
 pub const Loaded = struct {
@@ -96,12 +97,12 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         errdefer if (own.v) |v| v.deinit();
     }
     const vision_slot: u64 = if (o.vision) |v| @as(u64, v.image_tokens) * own.w.config.dim * 2 + @as(u64, context) * 4 else 0;
-    const per_slot = st.Slot.bytesPerSlot(&own.w.config, context, has_mtp) + vision_slot;
+    const per_slot = st.Slot.bytesPerSlot(&own.w.config, context, has_mtp, o.kv8) + vision_slot;
     const scratch_est: u64 = 1024 << 20;
     const room: u64 = if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64);
     const n = try fit(room, o.lanes, o.lanes_fixed, per_slot, scratch_est);
 
-    own.b = try be.Backend.init(gpa, ctx.d, &own.w, &own.k, own.s, context, n, o.drafts, o.mtp_drafts, own.vt, if (o.vision) |v| v.image_tokens else 0);
+    own.b = try be.Backend.init(gpa, ctx.d, &own.w, &own.k, own.s, context, n, o.drafts, o.mtp_drafts, own.vt, if (o.vision) |v| v.image_tokens else 0, o.kv8);
     errdefer own.b.deinit();
     return .{
         .backend = own.b.backend(),
