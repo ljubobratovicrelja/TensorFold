@@ -164,6 +164,8 @@ fn loadTiles(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function
 
 /// BF16 prompt tile: 128x128, eight warps, three 32 KiB stages and one barrier per stage.
 pub const prompt_shared: u32 = 3 * (128 + 128) * group * 2 + 128;
+/// MXFP8 prompt tile: 128x128, eight warps, three stages (16 KiB X + 8 KiB W + 256 B S) and barriers.
+pub const prompt_mxfp8_shared: u32 = 3 * (128 * group * 2 + 128 * group + 128 * 2) + 128;
 pub const prompt_rows: usize = 512;
 pub const prompt_k32_shared: u32 = 3 * (128 + 128) * 32 * 2;
 
@@ -180,9 +182,13 @@ pub fn promptSymbol(comptime out: Out, comptime fused: bool) [:0]const u8 {
     return std.fmt.comptimePrint("_ZN7tf_qmmf11qmmf_kernelILi4ELi128ELi128ELi2ELi4ELi3ELb{d}ELb0ELb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", .{ @intFromBool(out == .f32), @intFromBool(fused) });
 }
 
-/// Only large BF16 grids use the prompt tile; the packed allocation contains complete 128-column tiles.
+pub fn promptMxfp8Symbol(comptime out: Out, comptime fused: bool) [:0]const u8 {
+    return std.fmt.comptimePrint("_ZN7tf_qmmf11qmmf_kernelILi2ELi128ELi128ELi2ELi4ELi3ELb{d}ELb0ELb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", .{ @intFromBool(out == .f32), @intFromBool(fused) });
+}
+
+/// Only large BF16/MXFP8 grids use the prompt tile; the packed allocation contains complete 128-column tiles.
 pub fn promptEligible(m: usize, w: Weight) bool {
-    return m >= prompt_rows and w.mode == .bf16 and w.n >= 128 and
+    return m >= prompt_rows and (w.mode == .bf16 or w.mode == .mxfp8) and w.n >= 128 and
         (w.k >= 512 or (w.n == 10240 and w.k == 320) or (w.n == 8192 and w.k == 256)) and w.npad % 128 == 0;
 }
 
@@ -195,6 +201,7 @@ pub const Lane = struct {
     half_below: usize = half_below_default,
     shared_down: [4]Function = undefined,
     prompt: ?[2][2]Function = null, // Out, then plain / fused; loadPrompt() fills it on sm_12x
+    prompt_mxfp8: ?[2][2]Function = null, // Out, then plain / fused; MXFP8 128x128 prompt tile on sm_12x
     prompt_k32: ?[2]Function = null, // Out; unsplit BF16 prompt calls, loadPrompt() fills it on sm_12x
     prompt_sms: usize = 0, // the device's SMs: the tile runs when its blocks fill more than half of them
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
@@ -238,6 +245,12 @@ pub const Lane = struct {
             try f.allowDynamicShared(prompt_shared);
             prompt[oi][fi] = f;
         };
+        var prompt_mxfp8: [2][2]Function = undefined;
+        inline for (.{ Out.bf16, Out.f32 }, 0..) |out, oi| inline for (.{ false, true }, 0..) |fused, fi| {
+            const f = try l.mod.function(promptMxfp8Symbol(out, fused));
+            try f.allowDynamicShared(prompt_mxfp8_shared);
+            prompt_mxfp8[oi][fi] = f;
+        };
         var k32: [2]Function = undefined;
         inline for (.{ Out.bf16, Out.f32 }, 0..) |out, oi| {
             const f = try l.mod.function(promptK32Symbol(out));
@@ -249,6 +262,7 @@ pub const Lane = struct {
         var sms: c_int = 0;
         try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
         l.prompt = prompt;
+        l.prompt_mxfp8 = prompt_mxfp8;
         l.prompt_k32 = k32;
         l.prompt_sms = @intCast(@max(sms, 1));
     }
@@ -289,12 +303,12 @@ pub const Lane = struct {
         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
         const prompt = l.usesPrompt(m, w);
-        const k32 = prompt and p.sk == 1 and l.prompt_k32 != null;
+        const k32 = prompt and w.mode == .bf16 and p.sk == 1 and l.prompt_k32 != null;
         const bm: usize = if (prompt) 128 else p.bm;
         const rows_t = (m + bm - 1) / bm;
         const hm = halfModeIndex(w.mode);
         const half = hm != null and p.bm == 16 and !p.fused and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
-        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) l.half[hm.?][@backingInt(out)][@intFromBool(p.cluster)] else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) (if (w.mode == .mxfp8) l.prompt_mxfp8.?[@backingInt(out)][@intFromBool(p.fused)] else l.prompt.?[@backingInt(out)][@intFromBool(p.fused)]) else if (half) l.half[hm.?][@backingInt(out)][@intFromBool(p.cluster)] else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
         const cols: usize = if (prompt) 128 else if (half) 32 else bn;
         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
         var args: launch_.Args = .{};
@@ -314,7 +328,7 @@ pub const Lane = struct {
         try launch_.launch(f, .{
             .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused) 1 else p.sk },
             .block = .{ .x = if (prompt) 256 else threads, .y = 1, .z = 1 },
-            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
+            .shared = if (k32) prompt_k32_shared else if (prompt) (if (w.mode == .mxfp8) prompt_mxfp8_shared else prompt_shared) else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
             .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
         }, s, &args);
         if (p.reduce) {

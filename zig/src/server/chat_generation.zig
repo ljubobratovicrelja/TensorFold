@@ -133,6 +133,7 @@ pub const Generation = struct {
         const all = try g.visible.extend(g.a, g.srv.text, reply_text.decodeText, fresh.items);
         if (g.visible.pending()) return; // a character still split across tokens
         if (g.srv.text.vtable.format == .kimi) return @import("chat_kimi.zig").stream(g, sink);
+        if (g.srv.text.vtable.format == .mistral) return @import("chat_mistral.zig").stream(g, sink);
         const raw_visible = g.stops.visible(all, true);
         const text = try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools); // MiniMax-M3's calls as DSML
         var answer = text;
@@ -276,7 +277,18 @@ pub const Generation = struct {
         const finished_ns = nowNs(g.srv.io);
         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);
         const raw = try g.srv.text.decode(a, content_tokens);
-        const native = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else null;
+        const NativeParsed = struct { content: []const u8, reasoning: []const u8, calls: ?[]Value, reasoning_tokens: usize };
+        const native: ?NativeParsed = switch (g.srv.text.vtable.format) {
+            .kimi => blk: {
+                const r = try @import("chat_kimi.zig").read(g, content_tokens, true);
+                break :blk .{ .content = r.content, .reasoning = r.reasoning, .calls = r.calls, .reasoning_tokens = r.reasoning_tokens };
+            },
+            .mistral => blk: {
+                const r = try @import("chat_mistral.zig").read(g, content_tokens, true);
+                break :blk .{ .content = r.content, .reasoning = r.reasoning, .calls = r.calls, .reasoning_tokens = r.reasoning_tokens };
+            },
+            .template => null,
+        };
         const raw_visible = g.stops.visible(raw, false);
         const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.tools);
         // closed before the think split, so a call ending an unclosed think block is the answer

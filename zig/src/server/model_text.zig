@@ -88,8 +88,8 @@ pub const Rendered = struct {
             }
             return out.toOwnedSlice(a);
         }
-        if (t.vtable.format == .kimi and r.text.len > 0) {
-            problem.* = "Kimi chat requires its release segment boundaries";
+        if ((t.vtable.format == .kimi or t.vtable.format == .mistral) and r.text.len > 0) {
+            problem.* = "native chat renderer requires its release segment boundaries";
             return error.Template;
         }
         return t.encodeMasked(a, r.text, r.spans, problem);
@@ -147,7 +147,7 @@ pub const Text = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        format: enum { template, kimi } = .template,
+        format: enum { template, kimi, mistral } = .template,
         /// Ids of ``text``, special-token text included as its token; ``add_special`` adds what the tokenizer prepends.
         encode: *const fn (ctx: *anyopaque, a: Allocator, text: []const u8, add_special: bool) Error![]u32,
         /// UTF-8 of ``ids`` with special tokens; bytes ending mid-character decode as U+FFFD, as Python's replace does.

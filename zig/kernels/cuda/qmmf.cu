@@ -45,7 +45,7 @@ struct Tile {
     static constexpr int S = MODE == FP4 || MODE == FP8G ? BN * 4 : MODE == MXFP8 ? BN * 2 : 0;
     static constexpr int STAGE = (X + W + S + 127) / 128 * 128;
     static constexpr int PARTIALS = MT * NT * 4 * THREADS * 4;
-    static constexpr int BARRIERS = MODE == BF16 && BN > 64 ? 128 : 0;
+    static constexpr int BARRIERS = (MODE == BF16 || MODE == MXFP8) && BN > 64 ? 128 : 0;
     static constexpr int SMEM = (STAGES * STAGE > PARTIALS ? STAGES * STAGE : PARTIALS) + BARRIERS;
 };
 
@@ -210,6 +210,15 @@ BF16_PROMPT(false, true)
 BF16_PROMPT(true, false)
 BF16_PROMPT(true, true)
 #undef BF16_PROMPT
+#define MXFP8_PROMPT(F32, FUSE) \
+    template __global__ void qmmf_kernel<MXFP8, 128, 128, 2, 4, 3, F32, false, FUSE>( \
+        const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, \
+        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+MXFP8_PROMPT(false, false)
+MXFP8_PROMPT(false, true)
+MXFP8_PROMPT(true, false)
+MXFP8_PROMPT(true, true)
+#undef MXFP8_PROMPT
 
 // Unsplit K32 needs no inter-slice partial buffer or bulk-copy barrier storage.
 struct PromptK32Tile {

@@ -23,7 +23,16 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
     }
     const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
     defer gpa.free(index);
-    if (Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26))) |text| {
+    const index_text = Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26)) catch |err| blk: {
+        if (err != error.FileNotFound) return err;
+        const mistral_index = try std.fs.path.join(gpa, &.{ dir, "consolidated.safetensors.index.json" });
+        defer gpa.free(mistral_index);
+        break :blk Io.Dir.cwd().readFileAlloc(io, mistral_index, gpa, .limited(1 << 26)) catch |err2| {
+            if (err2 != error.FileNotFound) return err2;
+            break :blk null;
+        };
+    };
+    if (index_text) |text| {
         defer gpa.free(text);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
         defer parsed.deinit();
@@ -36,14 +45,14 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
             try names.ensureUnusedCapacity(gpa, 1);
             names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, file }, 0));
         }
-    } else |err| {
-        if (err != error.FileNotFound) return err;
+    } else {
         var d = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
         defer d.close(io);
         var it = d.iterate();
         while (try it.next(io)) |e| {
             if (e.kind != .file and e.kind != .sym_link) continue;
-            if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
+            const is_model = std.mem.startsWith(u8, e.name, "model") or std.mem.startsWith(u8, e.name, "consolidated");
+            if (!is_model or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
             try names.ensureUnusedCapacity(gpa, 1);
             names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, e.name }, 0));
         }

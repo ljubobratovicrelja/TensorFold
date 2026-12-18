@@ -85,7 +85,7 @@ fn entry(srv: *Server, a: Allocator, id: u32, logprob: f32) Allocator.Error!*jso
 
 /// The engine gives rows and each token's exact bytes, in a reply format read as text (not Kimi's token channels).
 pub fn offered(srv: *Server, a: Allocator) Allocator.Error!bool {
-    if (!srv.info.capability(.logprobs) or srv.text.vtable.format == .kimi) return false;
+    if (!srv.info.capability(.logprobs) or srv.text.vtable.format == .kimi or srv.text.vtable.format == .mistral) return false;
     return (try srv.text.tokenBytes(a, 0)) != null; // a tokenizer whose decoding depends on context has none
 }
 

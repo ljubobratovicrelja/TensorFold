@@ -241,11 +241,18 @@ fn fail(message: []const u8) u8 {
 }
 
 fn modelType(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const u8) ![]const u8 {
-    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse return "unknown";
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
-    if (doc != .object) return "unknown";
-    const t = doc.object.get("model_type") orelse return "unknown";
-    return if (t == .string) t.string else "unknown";
+    if (try @import("checkpoint_config").read(a, io, dir, problem)) |bytes| {
+        const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
+        if (doc != .object) return "unknown";
+        const t = doc.object.get("model_type") orelse return "unknown";
+        return if (t == .string) t.string else "unknown";
+    }
+    const params_path = try std.fs.path.join(a, &.{ dir, "params.json" });
+    const params_bytes = std.Io.Dir.cwd().readFileAlloc(io, params_path, a, .limited(1 << 20)) catch return "unknown";
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, params_bytes, .{}) catch return "unknown";
+    if (doc == .object and doc.object.get("hybrid_layer_pattern") != null and doc.object.get("gdp") != null)
+        return "mistral_large5";
+    return "unknown";
 }
 
 /// The family's defaults, generation_config.json's sampling, then the serve flags (family_sampling.resolve).

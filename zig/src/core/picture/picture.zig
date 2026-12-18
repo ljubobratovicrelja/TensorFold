@@ -10,6 +10,7 @@ pub const resample = @import("resample.zig");
 pub const tags = @import("tags.zig");
 pub const identity = @import("identity.zig");
 pub const patches = @import("patches.zig");
+pub const pixtral = @import("pixtral.zig");
 pub const normalize = @import("normalize.zig");
 
 pub const Error = error{ Invalid, Oversized, Animated, CmykJpeg, NoJpegLibrary, JpegLibraryVersion, NoWebpLibrary, WebpLibraryVersion, OutOfMemory };
@@ -154,6 +155,7 @@ test {
     _ = tags;
     _ = identity;
     _ = patches;
+    _ = pixtral;
     _ = normalize;
     _ = @import("normalize_test.zig");
     _ = @import("picture_test.zig");
