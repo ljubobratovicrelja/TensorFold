@@ -174,10 +174,11 @@ pub const MistralText = struct {
             .reasoning_effort = if (options.enable_thinking) options.reasoning_effort orelse t.tok.default_effort else null,
             .tools = options.tools orelse .null,
             .response_format = options.response_format orelse .null,
+            .images = options.images,
         }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             problem.* = if (err == error.UnsupportedVision)
-                "NemoChonk vision input is not supported yet; send text-only messages"
+                "NemoChonk image input needs --vision: serve with --vision to send images"
             else
                 try std.fmt.allocPrint(a, "Mistral v15 cannot render this request ({s})", .{@errorName(err)});
             return error.Template;
