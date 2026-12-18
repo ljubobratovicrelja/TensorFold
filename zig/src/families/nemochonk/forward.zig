@@ -5,9 +5,13 @@ const cfg = @import("config.zig");
 const wts = @import("weights.zig");
 const kern = @import("kernels.zig");
 const st = @import("state.zig");
+const vision = @import("vision_offer.zig");
 
 const Driver = cuda.Driver;
 const Stream = cuda.Stream;
+
+/// Image rows of a prompt pass: features [rows, dim] bf16 and per-row feature index (-1: text).
+pub const ImageRows = struct { features: u64 = 0, src: u64 = 0, tower: ?*vision.Tower = null };
 
 pub const BatchLane = struct {
     slot: *const st.Slot,
@@ -195,11 +199,13 @@ pub fn runTrunkBatchDev(
     logits_dst: u64,
     hidden_dst: u64,
     gcfg: DsaGraphCfg,
+    img: ImageRows,
 ) !void {
     const c = &w.config;
     if (total_rows == 0 or total_rows > sc.max_rows or batch.len == 0 or batch.len > kern.max_lanes) return error.BadBatchSize;
 
     try k.embedWide(s, ids_dev, w.tok_embeddings, sc.streams.ptr, total_rows, c.dim, c.num_residuals);
+    if (img.src != 0) try img.tower.?.splice(s, img.features, img.src, sc.streams.ptr, total_rows, c.dim, c.num_residuals);
 
     for (w.blocks) |*b| {
         if (b.ffn == .moe) {
@@ -258,10 +264,11 @@ pub fn runTrunk(
     logits_dst: u64,
     hidden_dst: u64,
     snap_gdp: bool,
+    img: ImageRows,
 ) !void {
     try d.check(d.api.cuMemcpyHtoDAsync_v2(sc.ids.ptr, tokens.ptr, tokens.len * 4, s.handle), "upload ids");
     const b = [_]BatchLane{.{ .slot = slot, .pos0 = pos0, .row0 = 0, .rows = tokens.len, .snap = snap_gdp }};
-    try runTrunkBatchDev(d, s, w, k, &b, sc, sc.ids.ptr, tokens.len, logits_rows, logits_dst, hidden_dst, .{});
+    try runTrunkBatchDev(d, s, w, k, &b, sc, sc.ids.ptr, tokens.len, logits_rows, logits_dst, hidden_dst, .{}, img);
 }
 
 /// Run the 1-layer NemoChonk MTP head across `batch` lanes with device IDs `ids_dev` and `hidden_in [total_rows, dim]`.

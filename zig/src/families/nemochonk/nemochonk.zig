@@ -8,6 +8,7 @@ pub const forward = @import("forward.zig");
 pub const backend = @import("backend.zig");
 pub const native = @import("native.zig");
 pub const vision = @import("vision.zig");
+pub const vision_offer = @import("vision_offer.zig");
 
 test {
     _ = config;
@@ -18,4 +19,5 @@ test {
     _ = backend;
     _ = native;
     _ = vision;
+    _ = vision_offer;
 }

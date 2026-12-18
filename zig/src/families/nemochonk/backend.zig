@@ -7,6 +7,7 @@ const kern = @import("kernels.zig");
 const st = @import("state.zig");
 const fwd = @import("forward.zig");
 const snap = @import("snap.zig");
+const vision = @import("vision_offer.zig");
 
 const Allocator = std.mem.Allocator;
 const be = lanes.backend;
@@ -79,6 +80,7 @@ const Lane = struct {
     rule_host: cuda.sample.Rule = std.mem.zeroes(cuda.sample.Rule),
     need_mtp_bridge: bool = false,
     fill: ?usize = null,
+    media: ?*vision.Media = null,
 };
 
 pub const Backend = struct {
@@ -108,8 +110,11 @@ pub const Backend = struct {
     context: usize,
     use_mtp: bool,
     mtp_depth: u32,
+    vt: ?*vision.Tower = null,
+    image_tokens: u32 = 0,
+    src_dev: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
 
-    pub fn init(gpa: Allocator, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32) !Backend {
+    pub fn init(gpa: Allocator, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32, vision_tower: ?*vision.Tower, image_tokens: u32) !Backend {
         const has_mtp = drafts and w.mtp != null;
         const slots = try gpa.alloc(st.Slot, n_slots);
         errdefer gpa.free(slots);
@@ -157,6 +162,9 @@ pub const Backend = struct {
 
         const cap_depth: u32 = @intCast(@min(st.max_snap, max_window - 1));
         const depth: u32 = if (has_mtp) @min(mtp_drafts orelse @as(u32, @intCast(w.config.mtp_depth)), cap_depth) else 0;
+        var src_dev: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        errdefer if (src_dev.len > 0) src_dev.free();
+        if (image_tokens > 0) src_dev = try cuda.DeviceBuffer.alloc(d, prompt_rows * 4);
         return .{
             .gpa = gpa,
             .d = d,
@@ -182,6 +190,9 @@ pub const Backend = struct {
             .context = context,
             .use_mtp = has_mtp and depth > 0,
             .mtp_depth = depth,
+            .vt = vision_tower,
+            .image_tokens = image_tokens,
+            .src_dev = src_dev,
         };
     }
 
@@ -191,11 +202,13 @@ pub const Backend = struct {
         x.gpa.destroy(x.graph_eng);
         var it = x.lanes_map.valueIterator();
         while (it.next()) |l| {
+            if (l.media) |m| m.deinit();
             l.rows.deinit(x.gpa);
             l.held.deinit(x.gpa);
             l.held_probs.deinit(x.gpa);
         }
         x.lanes_map.deinit(x.gpa);
+        if (x.src_dev.len > 0) x.src_dev.free();
         x.draft_probs.free();
         x.draft_ids.free();
         x.mtp_next_h.free();
@@ -287,7 +300,7 @@ pub const Backend = struct {
     fn opening(x: *Backend, s: *Stream) !*Lane {
         const p = s.prompt();
         if (p.len == 0) return error.EmptyPrompt;
-        if (s.images.len > 0) return error.NemoChonkTextOnly;
+        if (s.images.len > 0 and x.vt == null) return error.NemoChonkTextOnly;
         if (p.len + @as(usize, s.max_new) + max_window > x.context) return error.PastContext;
         const got = try x.lanes_map.getOrPut(x.gpa, s);
         if (!got.found_existing) {
@@ -299,6 +312,10 @@ pub const Backend = struct {
             got.value_ptr.* = .{ .slot = slot };
         }
         const l = got.value_ptr;
+        if (l.media) |m| {
+            m.deinit();
+            l.media = null;
+        }
         l.sampled = false;
         l.len = 0;
         l.mtp_len = 0;
@@ -351,6 +368,22 @@ pub const Backend = struct {
             l.mtp_len = at;
             l.need_mtp_bridge = false;
         }
+        if (s.images.len > 0 and l.media == null) {
+            l.media = try vision.media(x.gpa, x.d, x.vt.?, x.w.config.vision.?, p, s.images, @intCast(at), x.image_tokens);
+        }
+        var img: fwd.ImageRows = .{};
+        if (l.media) |m| {
+            const slice = m.p.src[at..end];
+            var any = false;
+            for (slice) |v| if (v >= 0) {
+                any = true;
+                break;
+            };
+            if (any) {
+                try x.upload(x.src_dev.ptr, std.mem.sliceAsBytes(slice));
+                img = .{ .features = m.features.ptr, .src = x.src_dev.ptr, .tower = x.vt };
+            }
+        }
         try fwd.runTrunk(
             x.d,
             x.s,
@@ -364,6 +397,7 @@ pub const Backend = struct {
             if (done) sl.last_logits.ptr else 0,
             if (done or x.use_mtp) sl.last_hidden.ptr else 0,
             false,
+            img,
         );
         if (x.use_mtp) {
             const n_abs = (end - at) - 1;
@@ -372,6 +406,12 @@ pub const Backend = struct {
             }
             l.mtp_len = end - 1;
             l.need_mtp_bridge = !done;
+        }
+        if (done) {
+            if (l.media) |m| {
+                m.deinit();
+                l.media = null;
+            }
         }
         s.fill_at.store(@intCast(end), .monotonic);
         l.fill = if (done) null else end;
@@ -445,7 +485,7 @@ pub const Backend = struct {
         const tok = try x.feedValue(feed);
         if (position != l.len + 1) return error.PositionMismatch;
         const sl = &x.slots[l.slot];
-        try fwd.runTrunk(x.d, x.s, x.w, x.k, sl, &x.sc, &.{tok}, @intCast(l.len), 1, x.sc.logits_f32.ptr, sl.last_hidden.ptr, false);
+        try fwd.runTrunk(x.d, x.s, x.w, x.k, sl, &x.sc, &.{tok}, @intCast(l.len), 1, x.sc.logits_f32.ptr, sl.last_hidden.ptr, false, .{});
         l.len += 1;
         const h = x.next;
         try x.drawSingle(l, x.sc.logits_f32.ptr, position, x.nextHandle());
@@ -470,7 +510,7 @@ pub const Backend = struct {
         fn run(raw: *anyopaque, stream: cuda.Stream) anyerror!void {
             const c: *VerifyCtx = @ptrCast(@alignCast(raw));
             const x = c.x;
-            try fwd.runTrunkBatchDev(x.d, stream, x.w, x.k, c.batch, &x.sc, x.sc.ids.ptr, c.total_rows, c.total_rows, x.sc.logits_f32.ptr, x.mtp_hist.ptr, c.gcfg);
+            try fwd.runTrunkBatchDev(x.d, stream, x.w, x.k, c.batch, &x.sc, x.sc.ids.ptr, c.total_rows, c.total_rows, x.sc.logits_f32.ptr, x.mtp_hist.ptr, c.gcfg, .{});
             const v = x.w.config.vocab_size;
             const tok_dst = x.ring_tok.ptr + ring * 4;
             const all_mask: u8 = (@as(u8, 1) << @intCast(c.batch.len)) - 1;
@@ -606,7 +646,7 @@ pub const Backend = struct {
                     try sl.restoreGdpSnap(x.d, x.s, kept - 1);
                 } else {
                     try sl.restoreGdp(x.d, x.s);
-                    try fwd.runTrunk(x.d, x.s, x.w, x.k, sl, &x.sc, l.rows.items[0..kept], @intCast(l.base), 0, 0, 0, false);
+                    try fwd.runTrunk(x.d, x.s, x.w, x.k, sl, &x.sc, l.rows.items[0..kept], @intCast(l.base), 0, 0, 0, false, .{});
                 }
             }
             l.len = l.base + kept;
@@ -776,6 +816,7 @@ pub const Backend = struct {
     fn dropLane(x: *Backend, s: *const Stream) void {
         if (x.lanes_map.fetchRemove(s)) |kv| {
             var l = kv.value;
+            if (l.media) |m| m.deinit();
             x.free[l.slot] = true;
             l.rows.deinit(x.gpa);
             l.held.deinit(x.gpa);

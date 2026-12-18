@@ -13,7 +13,7 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
         fn f(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
             const t: *T = @ptrCast(@alignCast(ctx));
             const p = try t.prepare(a, bytes, max_tokens);
-            return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+            return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash, .cols = if (comptime @hasField(@TypeOf(p), "cols")) p.cols else 0 };
         }
     }.f;
     if (comptime T == qwen35.native.vision.Vision) {
@@ -25,6 +25,7 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
     const wrap: ?[2]u32 = if (@hasDecl(T, "template_wraps")) null else .{ x.marks.open, x.marks.close };
     var out: api.Vision = .{ .ctx = x, .prepare = prepare, .image_token = x.marks.image, .markers = &x.mark_ids, .wrap = wrap, .image_tokens = x.limits.image_tokens, .max_images = x.limits.max_images, .explain = T.explain };
     if (comptime @hasDecl(T, "part_type")) out.part_type = T.part_type; // the template's name for an image part
+    if (comptime @hasField(T, "row_markers")) out.rows = .{ .break_token = x.row_markers.break_token, .end_token = x.row_markers.end_token };
     if (comptime T == nemotron.native.vision.Vision) {
         // video: the checkpoint's temporal projection, and a reserved token for the template's `<video>`
         if (x.cfg.video_temporal == 2 and x.marks.video != null) if (open) |o| {
@@ -246,4 +247,34 @@ test "actual Qwen offer keeps its image_url type and template-owned markers" {
     try std.testing.expectEqual(@as(u32, 57), held.image_token);
     try std.testing.expectEqualSlices(u32, &q.markers, held.markers);
     try std.testing.expect(held.wrap == null and held.video == null);
+}
+
+test "a row-layout tower forwards cols and row markers through the generic offer path" {
+    const Marks = struct { open: u32 = 10, image: u32 = 10, close: u32 = 10 };
+    const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
+    const Rows = struct { break_token: u32 = 12, end_token: u32 = 13 };
+    const Prepared = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, cols: u32, hash: u64 };
+    const Wraps = struct {
+        pub const template_wraps = true;
+        marks: Marks = .{},
+        mark_ids: [3]u32 = .{ 10, 12, 13 },
+        row_markers: Rows = .{},
+        limits: Limits = .{},
+        fn prepare(_: *@This(), a: Allocator, _: []const u8, _: u32) !Prepared {
+            return .{ .pixels = try a.alloc(f32, 0), .gh = 4, .gw = 4, .tokens = 4, .cols = 2, .hash = 7 };
+        }
+        fn explain(_: anyerror) ?[]const u8 {
+            return null;
+        }
+    };
+    var own: Wraps = .{};
+    const v = offer(@as(?*Wraps, &own), null).?;
+    try std.testing.expect(v.wrap == null);
+    try std.testing.expectEqual(@as(u32, 10), v.image_token);
+    try std.testing.expectEqual(@as(u32, 12), v.rows.?.break_token);
+    try std.testing.expectEqual(@as(u32, 13), v.rows.?.end_token);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 12, 13 }, v.markers);
+    const img = try v.prepare(v.ctx, std.testing.allocator, &.{}, 4096);
+    defer std.testing.allocator.free(img.pixels);
+    try std.testing.expectEqual(@as(u32, 2), img.cols);
 }
