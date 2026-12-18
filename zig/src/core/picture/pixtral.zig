@@ -135,8 +135,7 @@ const Axis = struct {
     }
 };
 
-/// OpenCV cv2.INTER_AREA on the float32 RGB array: separable area integration, horizontal then vertical.
-/// The same overlap formula covers shrinking and enlarging; we match cv2 to ~1e-5, not bit-exact.
+/// cv2.INTER_AREA on float32 RGB: separable (horizontal then vertical), area overlap for shrinking and enlarging.
 pub fn resizeArea(a: Allocator, img: picture.Rgb, out_w: usize, out_h: usize) Allocator.Error![]f32 {
     const in_w = img.width;
     const in_h = img.height;
@@ -192,8 +191,7 @@ fn layoutOf(cfg: Config) patches.Patches {
     };
 }
 
-/// CLIP normalization and merge-block order (block_y, block_x, merge_y, merge_x, [channel][y][x]).
-/// Follows patches.patchify on the resized float pixels, which do not fit its u8 Rgb input.
+/// CLIP normalization and merge-block order (block_y, block_x, merge_y, merge_x, [c][y][x]) on the resized f32 pixels.
 fn patchify(a: Allocator, pixels: []const f32, width: usize, height: usize, cfg: Config) Allocator.Error![]f32 {
     const layout = layoutOf(cfg);
     const p = cfg.patch;
