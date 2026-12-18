@@ -7,10 +7,12 @@ const wts = @import("weights.zig");
 const kern = @import("kernels.zig");
 const st = @import("state.zig");
 const be = @import("backend.zig");
+const vision = @import("vision_offer.zig");
 
 pub const model_type = "mistral_large5";
 pub const formats: []const []const u8 = &.{"mxfp4"};
 pub const default_context: i64 = 32768;
+pub const default_image_tokens: u32 = 4096;
 pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = be.prompt_rows;
 pub const snap_lookahead: u32 = 0;
@@ -27,6 +29,7 @@ pub const Options = struct {
     lanes: u32 = 4,
     lanes_fixed: bool = false,
     room: ?Room = null,
+    vision: ?vision.Limits = null,
 };
 
 pub const Loaded = struct {
@@ -38,6 +41,8 @@ pub const Loaded = struct {
     ctx: *anyopaque,
     deinit: *const fn (*anyopaque) void,
     target: *be.Backend,
+    /// --vision: the tower the server's image requests reach (native/cuda_vision_offer.zig).
+    vision: ?*vision.Vision = null,
 };
 
 const Owned = struct {
@@ -46,7 +51,17 @@ const Owned = struct {
     k: kern.Kernels,
     s: cuda.Stream,
     b: be.Backend,
+    vt: ?*vision.Tower = null,
+    v: ?*vision.Vision = null,
 };
+
+/// Device bytes the vision tower and its scratch take beside the text weights, 0 without --vision.
+pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
+    var c = try cfg.load(a, io, dir);
+    defer c.deinit(a);
+    const vc = c.vision orelse return error.NoVisionTower;
+    return vision.weightBytes(vc) + vision.scratchBytes(vc, vision.Tower.max_patches);
+}
 
 fn fit(room: u64, asked: u32, fixed: bool, per_slot: u64, scratch_bytes: u64) !usize {
     const max_lanes: usize = 8;
@@ -73,12 +88,20 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
 
     const context = @min(o.context, own.w.config.max_position_embeddings);
     const has_mtp = o.drafts and own.w.mtp != null;
-    const per_slot = st.Slot.bytesPerSlot(&own.w.config, context, has_mtp);
+    if (o.vision) |lim| {
+        const vc = own.w.config.vision orelse return error.NoVisionTower;
+        own.vt = try vision.Tower.load(gpa, io, ctx.d, own.s, dir, vc);
+        errdefer if (own.v == null) if (own.vt) |t| t.deinit();
+        own.v = try vision.Vision.init(gpa, io, vc, own.vt.?, .{ .image_tokens = lim.image_tokens, .max_images = lim.max_images });
+        errdefer if (own.v) |v| v.deinit();
+    }
+    const vision_slot: u64 = if (o.vision) |v| @as(u64, v.image_tokens) * own.w.config.dim * 2 + @as(u64, context) * 4 else 0;
+    const per_slot = st.Slot.bytesPerSlot(&own.w.config, context, has_mtp) + vision_slot;
     const scratch_est: u64 = 1024 << 20;
     const room: u64 = if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64);
     const n = try fit(room, o.lanes, o.lanes_fixed, per_slot, scratch_est);
 
-    own.b = try be.Backend.init(gpa, ctx.d, &own.w, &own.k, own.s, context, n, o.drafts, o.mtp_drafts);
+    own.b = try be.Backend.init(gpa, ctx.d, &own.w, &own.k, own.s, context, n, o.drafts, o.mtp_drafts, own.vt, if (o.vision) |v| v.image_tokens else 0);
     errdefer own.b.deinit();
     return .{
         .backend = own.b.backend(),
@@ -89,6 +112,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .ctx = own,
         .deinit = release,
         .target = &own.b,
+        .vision = own.v,
     };
 }
 
@@ -117,7 +141,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.UnsupportedNemoChonkSm => "NemoChonk (mistral_large5) is only supported on NVIDIA GB10 (SM 12.1) in this build",
         error.MissingParamsJson, error.UnsupportedNemoChonkConfig => "invalid or unsupported Mistral params.json for NemoChonk",
         error.UnsupportedNemoChonkGeometry => "this mistral_large5 checkpoint's geometry is not supported by the NemoChonk SM 12.1 kernels",
-        error.NemoChonkTextOnly => "NemoChonk vision input is not supported yet; serve without --vision and send text-only messages",
+        error.NemoChonkTextOnly => "NemoChonk image input needs --vision on this server",
+        error.NoVisionTower => "this NemoChonk checkpoint declares no vision tower; serve it without --vision",
+        error.ImageBudget => "the request's images exceed the NemoChonk visual-token budget",
         error.PastContext => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",
         error.NoFreeSlot => "every stream's caches are in use: retry once another request ends",
         error.NoDraftHead => "this NemoChonk checkpoint has no MTP draft head loaded",
@@ -133,6 +159,11 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 fn release(p: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(p));
     own.b.deinit();
+    if (own.v) |v| {
+        v.deinit();
+    } else if (own.vt) |t| {
+        t.deinit();
+    }
     own.w.deinit();
     own.s.deinit();
     own.k.deinit();
@@ -155,8 +186,13 @@ test "nemochonk refusals are worded cleanly" {
         error.MissingParamsJson,
         error.UnsupportedNemoChonkGeometry,
         error.NemoChonkTextOnly,
+        error.NoVisionTower,
+        error.ImageBudget,
         error.PastContext,
         error.NoFreeSlot,
     }) |e| try std.testing.expect(explain(null, e) != null);
+    try std.testing.expectEqualStrings("NemoChonk image input needs --vision on this server", explain(null, error.NemoChonkTextOnly).?);
+    try std.testing.expectEqualStrings("this NemoChonk checkpoint declares no vision tower; serve it without --vision", explain(null, error.NoVisionTower).?);
+    try std.testing.expectEqualStrings("the request's images exceed the NemoChonk visual-token budget", explain(null, error.ImageBudget).?);
     try std.testing.expect(explain(null, error.OutOfMemory) == null);
 }
