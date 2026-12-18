@@ -66,6 +66,32 @@ fn contentText(a: A, v: ?V) ![]const u8 {
     };
 }
 
+/// A tool message's content with image placeholders (multimodal tool results: vision_analyze, screenshots).
+fn toolContent(out: *Out, v: ?V, images: bool) !void {
+    const val = v orelse return;
+    switch (val) {
+        .null => {},
+        .string => |s| try out.plain(s, true),
+        .array => |arr| {
+            var any_image = false;
+            for (arr) |part| {
+                if (part != .object) return error.BadContent;
+                const kind = strOf(part.object.get("type")) orelse "";
+                if (std.mem.eql(u8, kind, "text")) {
+                    try out.plain(strOf(part.object.get("text")) orelse "", true);
+                } else if (std.mem.eql(u8, kind, "image_url")) {
+                    _ = try imageUrl(part);
+                    if (!images) return error.UnsupportedVision;
+                    try out.control("[IMG]");
+                    any_image = true;
+                } else return error.BadContent;
+            }
+            if (any_image and !images) return error.UnsupportedVision;
+        },
+        else => return error.BadContent,
+    }
+}
+
 const UserPart = union(enum) { text: []const u8, image };
 
 /// A user message's content parts in order, validating every part and its image URL.
@@ -249,9 +275,8 @@ pub fn render(a: A, messages: V, opts: Options) ![]const Segment {
             };
             try out.control("</s>");
         } else if (std.mem.eql(u8, role, "tool")) {
-            const text = try contentText(a, msg.object.get("content"));
             try out.control("[TOOL_RESULTS]");
-            try out.plain(text, true);
+            try toolContent(&out, msg.object.get("content"), opts.images);
             try out.control("[/TOOL_RESULTS]");
         } else return error.BadRole;
     }
@@ -323,7 +348,18 @@ test "mistral vision: image parts are refused outside user messages, without ima
     const assistant = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"assistant\",\"content\":[{s}]}}]", .{img}))).ok;
     try t.expectError(error.BadContent, render(a, assistant, .{ .images = true }));
     const tool = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"tool\",\"content\":[{s}]}}]", .{img}))).ok;
-    try t.expectError(error.BadContent, render(a, tool, .{ .images = true }));
+    try t.expectError(error.UnsupportedVision, render(a, tool, .{ .thinking = false }));
+    const tool_segs = try render(a, tool, .{ .thinking = false, .images = true });
+    try t.expectEqualStrings("[TOOL_RESULTS]", tool_segs[1].text);
+    try t.expectEqualStrings("[IMG]", tool_segs[2].text);
+    try t.expect(tool_segs[2].allow_special and !tool_segs[2].request);
+    try t.expectEqualStrings("[/TOOL_RESULTS]", tool_segs[3].text);
+    const tool_mixed = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"tool\",\"content\":[{{\"type\":\"text\",\"text\":\"see \"}},{s}]}}]", .{img}))).ok;
+    const mixed_segs = try render(a, tool_mixed, .{ .thinking = false, .images = true });
+    try t.expectEqualStrings("see ", mixed_segs[2].text);
+    try t.expectEqualStrings("[IMG]", mixed_segs[3].text);
+    const tool_unknown = (try json.parse(a, "[{\"role\":\"tool\",\"content\":[{\"type\":\"audio\",\"audio\":{}}]}]")).ok;
+    try t.expectError(error.BadContent, render(a, tool_unknown, .{ .thinking = false, .images = true }));
     const user = (try json.parse(a, try std.fmt.allocPrint(a, "[{{\"role\":\"user\",\"content\":[{s}]}}]", .{img}))).ok;
     try t.expectError(error.UnsupportedVision, render(a, user, .{ .thinking = false }));
     const video = (try json.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,YQ==\"}}]}]")).ok;
