@@ -175,7 +175,7 @@ fn parseVision(text_hidden: usize, vocab: usize, ve: std.json.ObjectMap) !Vision
     if (try boolField(ve, "adapter_bias")) return error.UnsupportedNemoChonkGeometry;
     if (!try boolField(ve, "projector_gelu_tanh_approximate")) return error.UnsupportedNemoChonkGeometry;
     if (max_image_size != v.image_size) return error.UnsupportedNemoChonkGeometry;
-    // Geometry invariants of the tower's kernels: hidden 2048, 16 heads of 128, patch 14, merge 2, image 1540, adapter 3072.
+    // Geometry invariants of the tower's kernels: hidden 2048, heads 16 of 128, patch 14, merge 2, image 1540.
     if (v.hidden != 2048 or v.heads != 16 or v.intermediate != 6144 or v.layers != 30) return error.UnsupportedNemoChonkGeometry;
     if (v.patch != 14 or v.merge != 2 or v.image_size != 1540 or v.rope_theta != 10000.0) return error.UnsupportedNemoChonkGeometry;
     if (v.text_hidden != 3072) return error.UnsupportedNemoChonkGeometry;
