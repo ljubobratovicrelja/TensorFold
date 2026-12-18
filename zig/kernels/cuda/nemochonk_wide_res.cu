@@ -1,5 +1,6 @@
 // NemoChonk (Mistral Large 5) wide residual, RMSNorm, clamped ReLU^2, and MTP helper kernels (SM 12.1).
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -207,21 +208,39 @@ extern "C" __global__ void nemochonk_f32_to_bf16(
     dst[i] = f32_bf16(src[i]);
 }
 
-// Greedy argmax over FP32 logits [R, V] -> out_ids [R].
-extern "C" __global__ void nemochonk_argmax_f32(
+// 32-CTA parallel argmax (+ optional single-pass online softmax sum): grid (32, R), block 256.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_argmax_part_f32(
     const float* __restrict__ logits,
-    uint32_t* __restrict__ out_ids,
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    float* __restrict__ part_sum,
     int R, int V) {
-    const int r = blockIdx.x;
+    const int sp = blockIdx.x;
+    const int r = blockIdx.y;
     if (r >= R) return;
+    const int nsp = gridDim.x;
+    const int chunk = (V + nsp - 1) / nsp;
+    const int i0 = sp * chunk;
+    const int i1 = min(V, i0 + chunk);
     const float* row = logits + static_cast<size_t>(r) * V;
+    const bool want_sum = (part_sum != nullptr);
+
     float bv = -INFINITY;
-    int bi = 0;
-    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    int bi = 0x7fffffff;
+    float ls = 0.0f;
+    for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
         const float v = row[i];
-        if (v > bv || (v == bv && i < bi)) {
-            bv = v;
-            bi = i;
+        if (want_sum) {
+            if (v > bv) {
+                ls = (bv == -INFINITY) ? 1.0f : (ls * expf(bv - v) + 1.0f);
+                bv = v;
+                bi = i;
+            } else {
+                if (v == bv && i < bi) bi = i;
+                ls += (bv == -INFINITY) ? 0.0f : expf(v - bv);
+            }
+        } else {
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
         }
     }
     const int lane = threadIdx.x & 31;
@@ -230,23 +249,262 @@ extern "C" __global__ void nemochonk_argmax_f32(
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
         const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float ol = want_sum ? __shfl_xor_sync(0xffffffffu, ls, off) : 0.0f;
+        if (want_sum) {
+            const float m = fmaxf(bv, ov);
+            const float w1 = (bv == -INFINITY) ? 0.0f : expf(bv - m);
+            const float w2 = (ov == -INFINITY) ? 0.0f : expf(ov - m);
+            ls = ls * w1 + ol * w2;
+        }
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ float sl[8];
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; sl[warp] = ls; }
     __syncthreads();
-    const int nwarps = blockDim.x >> 5;
     if (warp == 0) {
-        bv = (lane < nwarps) ? sv[lane] : -INFINITY;
-        bi = (lane < nwarps) ? si[lane] : 0x7fffffff;
+        bv = (lane < 8) ? sv[lane] : -INFINITY;
+        bi = (lane < 8) ? si[lane] : 0x7fffffff;
+        ls = (want_sum && lane < 8) ? sl[lane] : 0.0f;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
+        for (int off = 4; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
             const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const float ol = want_sum ? __shfl_xor_sync(0xffffffffu, ls, off) : 0.0f;
+            if (want_sum) {
+                const float m = fmaxf(bv, ov);
+                const float w1 = (bv == -INFINITY) ? 0.0f : expf(bv - m);
+                const float w2 = (ov == -INFINITY) ? 0.0f : expf(ov - m);
+                ls = ls * w1 + ol * w2;
+            }
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) out_ids[r] = static_cast<uint32_t>(bi);
+        if (lane == 0) {
+            const size_t at = static_cast<size_t>(r) * nsp + sp;
+            part_val[at] = bv;
+            part_idx[at] = bi;
+            if (want_sum) part_sum[at] = ls;
+        }
+    }
+}
+
+// Merge 32 argmax (+ optional online softmax) slices per row: grid R, block 32.
+extern "C" __global__ void __launch_bounds__(32) nemochonk_argmax_merge_f32(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    const float* __restrict__ part_sum,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_probs,
+    int R) {
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    const int lane = threadIdx.x;
+    const bool want_sum = (part_sum != nullptr && out_probs != nullptr);
+    const size_t at = static_cast<size_t>(r) * 32 + lane;
+    float bv = part_val[at];
+    int bi = part_idx[at];
+    float ls = want_sum ? part_sum[at] : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float ol = want_sum ? __shfl_xor_sync(0xffffffffu, ls, off) : 0.0f;
+        if (want_sum) {
+            const float m = fmaxf(bv, ov);
+            const float w1 = (bv == -INFINITY) ? 0.0f : expf(bv - m);
+            const float w2 = (ov == -INFINITY) ? 0.0f : expf(ov - m);
+            ls = ls * w1 + ol * w2;
+        }
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) {
+        out_ids[r] = static_cast<uint32_t>(bi);
+        if (want_sum) out_probs[r] = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
+    }
+}
+
+// GPU packer matching qmmf.zig:packBf16 bit-for-bit: raw BF16 [n, k] -> packed [npad * k] u16.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_pack_bf16(
+    const uint16_t* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int n, int k) {
+    const int npad = ((n + 127) / 128) * 128;
+    const size_t total = static_cast<size_t>(npad) * k;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int e = static_cast<int>(i & 3);
+    const int lane = static_cast<int>((i >> 2) & 31);
+    const int kt = static_cast<int>((i >> 7) & 3);
+    const int jj = static_cast<int>((i >> 9) & 7);
+    const size_t tg = i >> 12;
+    const size_t kg = static_cast<size_t>(k >> 6);
+    const size_t row = (tg / kg) * 64 + jj * 8 + (lane >> 2);
+    const size_t col = (tg % kg) * 64 + kt * 16 + 2 * (lane & 3) + (e & 1) + 8 * (e >> 1);
+    dst[i] = (row < static_cast<size_t>(n)) ? src[row * k + col] : 0u;
+}
+
+// GPU BF16 -> raw MXFP8 codes [n, k] + UE8M0 scales [n, k/32]. Uses qscale if non-null, else dynamic group-32 amax.
+// Grid: (ceil(n * (k/32) / 8)), Block: 256 (8 warps, 1 warp per 32-element group).
+extern "C" __global__ void __launch_bounds__(256) nemochonk_quant_mxfp8_bf16(
+    const __nv_bfloat16* __restrict__ src,
+    const float* __restrict__ qscale,
+    uint8_t* __restrict__ raw_codes,
+    uint8_t* __restrict__ raw_scales,
+    int n, int k) {
+    const int kg = k >> 5;
+    const size_t total_g = static_cast<size_t>(n) * kg;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 8 + warp;
+    if (gid >= total_g) return;
+    const float v = bf16_f32(src[gid * 32 + lane]);
+    uint8_t sb;
+    float inv_s;
+    if (qscale != nullptr) {
+        const float s = qscale[gid];
+        sb = static_cast<uint8_t>((__float_as_uint(s) >> 23) & 0xFFu);
+        inv_s = (s != 0.0f) ? (1.0f / s) : 0.0f;
+    } else {
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        if (amax == 0.0f) {
+            sb = 127u;
+            inv_s = 1.0f;
+        } else {
+            const float ratio = amax / 448.0f;
+            const uint32_t bits = __float_as_uint(ratio);
+            int exp_i = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+            if ((bits & 0x7FFFFFu) != 0u) exp_i += 1;
+            const int u = max(1, min(254, exp_i + 127));
+            sb = static_cast<uint8_t>(u);
+            inv_s = 1.0f / __uint_as_float(static_cast<uint32_t>(u) << 23);
+        }
+    }
+    const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
+    raw_codes[gid * 32 + lane] = static_cast<uint8_t>(c);
+    if (lane == 0) raw_scales[gid] = sb;
+}
+
+// GPU packer matching fp8.zig:packCodes + mxfp8.zig:packScales bit-for-bit.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_pack_mxfp8(
+    const uint8_t* __restrict__ raw_codes,
+    const uint8_t* __restrict__ raw_scales,
+    uint8_t* __restrict__ dst_codes,
+    uint8_t* __restrict__ dst_scales,
+    int n, int k) {
+    const int npad = ((n + 127) / 128) * 128;
+    const size_t total = static_cast<size_t>(npad) * k;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t kg = static_cast<size_t>(k >> 6);
+    if (i < total) {
+        const int b = static_cast<int>(i & 7);
+        const int h = static_cast<int>((i >> 3) & 1);
+        const int lane = static_cast<int>((i >> 4) & 31);
+        const int a = static_cast<int>((i >> 9) & 7);
+        const size_t tg = i >> 12;
+        const size_t row = (tg / kg) * 64 + a * 8 + (lane >> 2);
+        const int p = 16 * (b >> 2) + 4 * (lane & 3) + (b & 3);
+        const int kin = 16 * (p >> 4) + 2 * ((p & 15) >> 2) + (p & 1) + 8 * ((p & 3) >> 1);
+        const size_t col = (tg % kg) * 64 + h * 32 + kin;
+        dst_codes[i] = (row < static_cast<size_t>(n)) ? raw_codes[row * k + col] : 0u;
+    }
+    const size_t total_s = static_cast<size_t>(npad) * (k >> 5);
+    if (i < total_s) {
+        const int h = static_cast<int>(i & 1);
+        const int r = static_cast<int>((i >> 1) & 63);
+        const size_t tg = i >> 7;
+        const size_t row = (tg / kg) * 64 + r;
+        const size_t g = tg % kg;
+        dst_scales[i] = (row < static_cast<size_t>(n)) ? raw_scales[row * (k >> 5) + g * 2 + h] : 127u;
+    }
+}
+
+__device__ __forceinline__ uint8_t f32_to_e2m1(float x) {
+    const uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    uint8_t mag;
+    if (a < 0.25f) mag = 0u;
+    else if (a < 0.75f) mag = 1u;
+    else if (a < 1.25f) mag = 2u;
+    else if (a < 1.75f) mag = 3u;
+    else if (a < 2.5f) mag = 4u;
+    else if (a < 3.5f) mag = 5u;
+    else if (a < 5.0f) mag = 6u;
+    else mag = 7u;
+    return sign | mag;
+}
+
+// GPU BF16 -> raw NVFP4 codes [n, k/2] + E4M3 scales [n, k/16] for fast draft lm_head (16 threads per group).
+// Grid: (ceil(n * (k/16) / 16)), Block: 256 (16 half-warps).
+extern "C" __global__ void __launch_bounds__(256) nemochonk_quant_nvfp4_bf16(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ raw_codes,
+    uint8_t* __restrict__ raw_scales,
+    float global_scale,
+    int n, int k) {
+    const size_t total_g = static_cast<size_t>(n) * (k >> 4);
+    const int hw = threadIdx.x >> 4;
+    const int hl = threadIdx.x & 15;
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 16 + hw;
+    if (gid >= total_g) return;
+    const float v = bf16_f32(src[gid * 16 + hl]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float s_raw = (global_scale > 0.0f) ? (amax / (6.0f * global_scale)) : 0.0f;
+    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(s_raw, __NV_SATFINITE, __NV_E4M3);
+    const float s_dec = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3))) * global_scale;
+    const float inv_s = (s_dec > 0.0f) ? (1.0f / s_dec) : 0.0f;
+    const uint32_t nib = f32_to_e2m1(v * inv_s);
+    const uint32_t hi_nib = __shfl_down_sync(0xffffffffu, nib, 1);
+    if ((hl & 1) == 0) {
+        raw_codes[gid * 8 + (hl >> 1)] = static_cast<uint8_t>((nib & 0xFu) | ((hi_nib & 0xFu) << 4));
+    }
+    if (hl == 0) raw_scales[gid] = static_cast<uint8_t>(sb);
+}
+
+// GPU packer matching nvfp4.zig:packWords + nvfp4.zig:packScales bit-for-bit.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_pack_nvfp4(
+    const uint8_t* __restrict__ raw_codes,
+    const uint8_t* __restrict__ raw_scales,
+    uint32_t* __restrict__ dst_words,
+    uint8_t* __restrict__ dst_scales,
+    int n, int k) {
+    const int npad = ((n + 127) / 128) * 128;
+    const size_t kg = static_cast<size_t>(k >> 6);
+    const size_t total_w = static_cast<size_t>(npad >> 6) * kg * 512;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total_w) {
+        const int v = static_cast<int>(idx & 1);
+        const int lane = static_cast<int>((idx >> 1) & 31);
+        const int j = static_cast<int>((idx >> 6) & 7);
+        const size_t tg = idx >> 9;
+        const size_t g = tg % kg;
+        const size_t row = (tg / kg) * 64 + j * 8 + (lane >> 2);
+        uint32_t word = 0u;
+        if (row < static_cast<size_t>(n)) {
+            static constexpr int offs[8] = {0, 8, 16, 24, 1, 9, 17, 25};
+            const uint8_t* crow = raw_codes + row * (k >> 1);
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int inp = static_cast<int>(g) * 64 + 32 * v + 2 * (lane & 3) + offs[p];
+                const uint8_t byte = crow[inp >> 1];
+                const uint32_t nib = (inp & 1) ? (byte >> 4) : (byte & 0xFu);
+                word |= nib << (4 * p);
+            }
+        }
+        dst_words[idx] = word;
+    }
+    const size_t total_s = static_cast<size_t>(npad) * (k >> 4);
+    if (idx < total_s) {
+        const int q = static_cast<int>(idx & 3);
+        const int c = static_cast<int>((idx >> 2) & 63);
+        const size_t tg = idx >> 8;
+        const size_t g = tg % kg;
+        const size_t row = (tg / kg) * 64 + c;
+        dst_scales[idx] = (row < static_cast<size_t>(n)) ? raw_scales[row * (k >> 4) + g * 4 + q] : 0u;
     }
 }
 

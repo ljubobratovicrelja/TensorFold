@@ -68,13 +68,13 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer own.k.deinit();
     own.s = try cuda.Stream.init(ctx.d, false);
     errdefer own.s.deinit();
-    own.w = try wts.load(gpa, io, ctx.d, dir, o.drafts);
+    own.w = try wts.load(gpa, io, ctx.d, &own.k, own.s, dir, o.drafts);
     errdefer own.w.deinit();
 
     const context = @min(o.context, own.w.config.max_position_embeddings);
     const has_mtp = o.drafts and own.w.mtp != null;
     const per_slot = st.Slot.bytesPerSlot(&own.w.config, context, has_mtp);
-    const scratch_est: u64 = 512 << 20;
+    const scratch_est: u64 = 1024 << 20;
     const room: u64 = if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64);
     const n = try fit(room, o.lanes, o.lanes_fixed, per_slot, scratch_est);
 
