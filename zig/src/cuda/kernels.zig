@@ -188,3 +188,4 @@ pub const nemochonk_wide_res: []const u8 = if (available) &Blob("fatbin_nemochon
 pub const nemochonk_mxfp4_moe: []const u8 = if (available) &Blob("fatbin_nemochonk_mxfp4_moe").bytes else &.{};
 pub const nemochonk_gdp: []const u8 = if (available) &Blob("fatbin_nemochonk_gdp").bytes else &.{};
 pub const nemochonk_dsa: []const u8 = if (available) &Blob("fatbin_nemochonk_dsa").bytes else &.{};
+pub const nemochonk_vision: []const u8 = if (available) &Blob("fatbin_nemochonk_vision").bytes else &.{};
