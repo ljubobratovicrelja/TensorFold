@@ -63,6 +63,7 @@ pub const Host = struct {
     startup: []u8 = &.{},
     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
     store: ?*api.prompt_cache.Store = null, // kept Nemotron states; null when the budget is 0
+    learned: ?api.prompt_imprint.Imprint = null, // --learn: shared states on disk, read back by later servers
     kv: kv_pages.Watch = .{}, // what the load ledger hears of the KV pool (cuda_kv_pool.zig)
     kv_count: ?*@import("core").kv_pool.Pool = null, // the paged pool the lane host's ledger admits (#1943)
     kv_plan: ?@import("cuda_ledger.zig").Plan = null, // the KV ledger's budget and cost, read by the lane host
@@ -408,11 +409,23 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         }
         try kv_pages.store(F, store, loaded, kept); // its snapshot slots, before a disk probe takes one
         h.store = store;
-        if (o.learn_conversations) if (o.learn) |root| {
-            if (F == nemotron.native) try cuda_disk.attach(a, io, &g.ctx, o, root, kernels, loaded, store);
-            if (comptime cuda_disk.keptDisk(F)) |K| try cuda_disk.attachKept(K, F.model_type, a, io, &g.ctx, o, root, kernels, loaded, store);
-        };
+        if (o.learn_conversations) {
+            if (o.learn) |root| {
+                if (F == nemotron.native) try cuda_disk.attach(a, io, &g.ctx, o, root, kernels, loaded, store);
+                if (comptime cuda_disk.keptDisk(F)) |K| try cuda_disk.attachKept(K, F.model_type, a, io, &g.ctx, o, root, kernels, loaded, store);
+            }
+        } else if (o.learn) |root| {
+            if (comptime cuda_disk.keptDisk(F)) |K| if (@hasDecl(K, "writeImprint")) {
+                if (@hasDecl(K, "bind")) K.bind(loaded.target, &g.ctx);
+                const p = try K.probe(a, io, loaded.backend, loaded.target);
+                const id = try cuda_disk.keptKey(K, a, io, &g.ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = F.model_type, .backend = "cuda" });
+                h.learned = try api.prompt_imprint.Imprint.open(gpa, root, id, @intFromFloat(o.learn_gib * (1 << 30)));
+                store.imprint = &h.learned.?;
+                std.log.info("{s}: learned prompt states on disk in {s} ({d} states, {d} MiB of {d} MiB)", .{ F.model_type, h.learned.?.dir, h.learned.?.metas.items.len, h.learned.?.total() >> 20, h.learned.?.cap >> 20 });
+            };
+        }
     }
+    errdefer if (h.learned) |*m| m.deinit();
     errdefer if (h.store) |store| kv_pages.closeStore(gpa, store);
     const share_limit = if (!share) 0 else if (counted.slots != null) paged.?.snaps else try @import("core").kv_prompts.sharing(); // what its slots hold
     if (comptime @hasDecl(F, "share_attach")) if (@import("cuda_streams.zig").opensStore(F, share, cache, share_limit)) {

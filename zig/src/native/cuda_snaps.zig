@@ -57,6 +57,7 @@ pub fn cacheBudget(comptime F: type, target: anytype, cache: u64) !u64 {
 
 /// The family's `snap_*` copies and `image`, its disk rows (null: none); a container-level value, so the pointer holds.
 pub fn Snaps(comptime F: type, comptime image: ?*const api.prompt_cache.rows.Image) type {
+    const has_imprint = @hasDecl(F, "kept_disk") and @hasDecl(F.kept_disk, "writeImprint");
     return struct {
         pub const vtable: api.prompt_cache.Snapshots.VTable = .{
             .bytes = F.snap_bytes,
@@ -64,6 +65,9 @@ pub fn Snaps(comptime F: type, comptime image: ?*const api.prompt_cache.rows.Ima
             .restore = F.snap_restore,
             .drop = F.snap_drop,
             .rows = image,
+            .write = if (has_imprint) F.kept_disk.writeImprint else null,
+            .read = if (has_imprint) F.kept_disk.readImprint else null,
+            .forget = if (has_imprint) F.kept_disk.forgetImprint else null,
             .charged = if (@hasDecl(F, "snap_charged")) F.snap_charged else null,
             .spare = if (@hasDecl(F, "snap_spare")) F.snap_spare else null,
             .reuses = if (@hasDecl(F, "snap_reuses")) F.snap_reuses else null,

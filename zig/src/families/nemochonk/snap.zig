@@ -86,6 +86,16 @@ pub fn save(gpa: Allocator, d: *const Driver, s: Stream, sl: *const st.Slot, c: 
     return saved;
 }
 
+pub fn blank(gpa: Allocator, d: *const Driver, c: *const cfg.Config, at: usize, has_mtp: bool, kv8: bool) !*Saved {
+    if (at == 0) return error.InvalidSnapPosition;
+    const total = bytes(c, at, has_mtp, kv8);
+    var buf = try DeviceBuffer.alloc(d, @intCast(total));
+    errdefer buf.free();
+    const saved = try gpa.create(Saved);
+    saved.* = .{ .at = @intCast(at), .has_mtp = has_mtp, .kv8 = kv8, .buf = buf };
+    return saved;
+}
+
 pub fn restore(d: *const Driver, s: Stream, sl: *const st.Slot, c: *const cfg.Config, saved: *const Saved) !void {
     if (saved.at == 0 or saved.at >= sl.context or saved.kv8 != sl.kv8) return error.InvalidSnapPosition;
     try transfer(d, s, sl, c, saved.buf.ptr, saved.at, saved.has_mtp, false);

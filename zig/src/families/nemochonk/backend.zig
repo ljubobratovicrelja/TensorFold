@@ -93,6 +93,7 @@ const Lane = struct {
 pub const Backend = struct {
     gpa: Allocator,
     d: *const cuda.Driver,
+    ctx: ?*const cuda.Context = null,
     w: *const wts.Weights,
     k: *const kern.Kernels,
     s: cuda.Stream,

@@ -17,6 +17,7 @@ pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = be.prompt_rows;
 pub const snap_lookahead: u32 = 0;
 pub const explains_open = true;
+pub const kept_disk = @import("disk.zig");
 
 pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
 

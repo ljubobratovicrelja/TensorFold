@@ -1,7 +1,7 @@
 //! NemoChonk (Mistral 5 Nano 95B-A7B) CUDA family module and host tests.
 const std = @import("std");
 
-pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module) *std.Build.Module {
+pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, api: *std.Build.Module) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("zig/src/families/nemochonk/nemochonk.zig"),
         .target = target,
@@ -11,6 +11,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             .{ .name = "cuda", .module = cuda },
             .{ .name = "core", .module = core },
             .{ .name = "lanes", .module = lanes },
+            .{ .name = "engine_api", .module = api },
         },
     });
 }
