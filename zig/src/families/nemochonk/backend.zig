@@ -123,8 +123,29 @@ pub const Backend = struct {
     image_tokens: u32 = 0,
     src_dev: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
     pending_prefill: ?PendingPrefill = null,
+    moe_profile_io: ?std.Io = null,
+    moe_profile_path: ?[]const u8 = null,
+    moe_prof_layers: usize = 0,
+    moe_auto: bool = false,
+    moe_verify_count: u64 = 0,
+    moe_prof_k_hist: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
+    moe_prof_hits: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
+    moe_prof_wt: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
+    moe_prof_reap: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
 
-    pub fn init(gpa: Allocator, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32, vision_tower: ?*vision.Tower, image_tokens: u32, kv8: bool) !Backend {
+    fn envInt(name: [*:0]const u8, fallback: i32) i32 {
+        const raw = std.c.getenv(name) orelse return fallback;
+        const s = std.mem.span(raw);
+        return std.fmt.parseInt(i32, s, 10) catch fallback;
+    }
+
+    fn envFloat(name: [*:0]const u8, fallback: f32) f32 {
+        const raw = std.c.getenv(name) orelse return fallback;
+        const s = std.mem.span(raw);
+        return std.fmt.parseFloat(f32, s) catch fallback;
+    }
+
+    pub fn init(gpa: Allocator, io: std.Io, d: *const cuda.Driver, w: *const wts.Weights, k: *const kern.Kernels, s: cuda.Stream, context: usize, n_slots: usize, drafts: bool, mtp_drafts: ?u32, vision_tower: ?*vision.Tower, image_tokens: u32, kv8: bool, moe_top_k: ?u32, moe_top_k_auto: bool, moe_profile: ?[]const u8) !Backend {
         const has_mtp = drafts and w.mtp != null;
         const slots = try gpa.alloc(st.Slot, n_slots);
         errdefer gpa.free(slots);
@@ -172,6 +193,56 @@ pub const Backend = struct {
 
         const cap_depth: u32 = @intCast(@min(st.max_snap, max_window - 1));
         const depth: u32 = if (has_mtp) @min(mtp_drafts orelse @as(u32, @intCast(w.config.mtp_depth)), cap_depth) else 0;
+        const active_top_k: usize = if (moe_top_k_auto) w.config.top_k else if (moe_top_k) |tk| @intCast(tk) else w.config.top_k;
+        sc.active_top_k = active_top_k;
+        const auto_k_min: i32 = if (moe_top_k_auto) std.math.clamp(envInt("TF_NEMOCHONK_MOE_AUTO_MIN", 3), 1, @as(i32, @intCast(w.config.top_k))) else 0;
+        const auto_mass: f32 = if (moe_top_k_auto) std.math.clamp(envFloat("TF_NEMOCHONK_MOE_AUTO_MASS", 0.60), 0.05, 1.0) else 0.0;
+        sc.moe_auto_k_min = auto_k_min;
+        sc.moe_auto_mass = auto_mass;
+        const prof_layers: usize = w.config.n_moe + @as(usize, if (has_mtp) 1 else 0);
+        const prof_elems: usize = prof_layers * w.config.num_experts;
+        var prof_k_hist: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        var prof_hits: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        var prof_wt: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        var prof_reap: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        var prof_path_owned: ?[]const u8 = null;
+        errdefer if (prof_path_owned) |pp| gpa.free(pp);
+        errdefer if (prof_k_hist.len > 0) prof_k_hist.free();
+        errdefer if (prof_hits.len > 0) prof_hits.free();
+        errdefer if (prof_wt.len > 0) prof_wt.free();
+        errdefer if (prof_reap.len > 0) prof_reap.free();
+        if (moe_top_k_auto or moe_profile != null) {
+            prof_k_hist = try cuda.DeviceBuffer.alloc(d, prof_layers * 32 * @sizeOf(u64));
+            try d.check(d.api.cuMemsetD8Async(prof_k_hist.ptr, 0, prof_k_hist.len, s.handle), "zero moe_prof_k_hist");
+            sc.moe_prof_k_hist = prof_k_hist.ptr;
+        }
+        if (moe_profile) |pp| {
+            prof_path_owned = try gpa.dupe(u8, pp);
+            prof_hits = try cuda.DeviceBuffer.alloc(d, prof_elems * @sizeOf(u64));
+            prof_wt = try cuda.DeviceBuffer.alloc(d, prof_elems * @sizeOf(f64));
+            prof_reap = try cuda.DeviceBuffer.alloc(d, prof_elems * @sizeOf(f64));
+            try d.check(d.api.cuMemsetD8Async(prof_hits.ptr, 0, prof_hits.len, s.handle), "zero moe_prof_hits");
+            try d.check(d.api.cuMemsetD8Async(prof_wt.ptr, 0, prof_wt.len, s.handle), "zero moe_prof_wt");
+            try d.check(d.api.cuMemsetD8Async(prof_reap.ptr, 0, prof_reap.len, s.handle), "zero moe_prof_reap");
+            sc.moe_prof_hits = prof_hits.ptr;
+            sc.moe_prof_wt = prof_wt.ptr;
+            sc.moe_prof_reap = prof_reap.ptr;
+        }
+        if (moe_top_k_auto or moe_profile != null) try s.synchronize();
+        if (moe_top_k_auto) {
+            std.log.info("nemochonk moe: top_k=auto (k_min={d} k_max={d} mass={d:.2}) profile={s}", .{
+                auto_k_min,
+                w.config.top_k,
+                auto_mass,
+                moe_profile orelse "off",
+            });
+        } else if (moe_top_k != null or moe_profile != null) {
+            std.log.info("nemochonk moe: top_k={d}/{d} profile={s}", .{
+                active_top_k,
+                w.config.top_k,
+                moe_profile orelse "off",
+            });
+        }
         var src_dev: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
         errdefer if (src_dev.len > 0) src_dev.free();
         if (image_tokens > 0) src_dev = try cuda.DeviceBuffer.alloc(d, prompt_rows * 4);
@@ -204,10 +275,161 @@ pub const Backend = struct {
             .vt = vision_tower,
             .image_tokens = image_tokens,
             .src_dev = src_dev,
+            .moe_profile_io = if (prof_path_owned != null) io else null,
+            .moe_profile_path = prof_path_owned,
+            .moe_prof_layers = if (prof_k_hist.len > 0) prof_layers else 0,
+            .moe_auto = moe_top_k_auto,
+            .moe_prof_k_hist = prof_k_hist,
+            .moe_prof_hits = prof_hits,
+            .moe_prof_wt = prof_wt,
+            .moe_prof_reap = prof_reap,
         };
     }
 
+    fn logKHist(x: *Backend, tag: []const u8) void {
+        if (x.moe_prof_k_hist.len == 0 or x.moe_prof_layers == 0) return;
+        const n_layers = x.moe_prof_layers;
+        const total = n_layers * 32;
+        const kh = x.gpa.alloc(u64, total) catch return;
+        defer x.gpa.free(kh);
+        x.d.check(x.d.api.cuMemcpyDtoH_v2(kh.ptr, x.moe_prof_k_hist.ptr, total * @sizeOf(u64)), "read moe_prof_k_hist") catch return;
+        var trunk_hist: [32]u64 = @splat(0);
+        var mtp_hist: [32]u64 = @splat(0);
+        var trunk_n: u64 = 0;
+        var trunk_sum: u64 = 0;
+        var mtp_n: u64 = 0;
+        var mtp_sum: u64 = 0;
+        for (0..n_layers) |li| {
+            const is_mtp = li >= x.w.config.n_moe;
+            for (0..x.w.config.top_k) |ki| {
+                const c = kh[li * 32 + ki];
+                if (is_mtp) {
+                    mtp_hist[ki] += c;
+                    mtp_n += c;
+                    mtp_sum += c * (ki + 1);
+                } else {
+                    trunk_hist[ki] += c;
+                    trunk_n += c;
+                    trunk_sum += c * (ki + 1);
+                }
+            }
+        }
+        if (trunk_n == 0) return;
+        var aw: std.Io.Writer.Allocating = .init(x.gpa);
+        defer aw.deinit();
+        const w = &aw.writer;
+        const tmean: f64 = @as(f64, @floatFromInt(trunk_sum)) / @as(f64, @floatFromInt(trunk_n));
+        const mmean: f64 = if (mtp_n > 0) @as(f64, @floatFromInt(mtp_sum)) / @as(f64, @floatFromInt(mtp_n)) else 0.0;
+        w.print("nemochonk moe auto-k ({s}): trunk mean={d:.2} ({d} rows)", .{ tag, tmean, trunk_n }) catch return;
+        for (0..x.w.config.top_k) |ki| {
+            if (trunk_hist[ki] > 0) {
+                const pct = 100.0 * @as(f64, @floatFromInt(trunk_hist[ki])) / @as(f64, @floatFromInt(trunk_n));
+                w.print(" k={d}:{d:.1}%", .{ ki + 1, pct }) catch return;
+            }
+        }
+        if (mtp_n > 0) w.print(" | mtp mean={d:.2} ({d} rows)", .{ mmean, mtp_n }) catch return;
+        std.log.info("{s}", .{aw.written()});
+    }
+
+    fn dumpMoeProfile(x: *Backend) void {
+        const path = x.moe_profile_path orelse return;
+        const io = x.moe_profile_io orelse return;
+        const n_layers = x.moe_prof_layers;
+        const e_cnt = x.w.config.num_experts;
+        const total = n_layers * e_cnt;
+        x.s.synchronize() catch |err| {
+            std.log.err("nemochonk moe profile sync failed: {s}", .{@errorName(err)});
+            return;
+        };
+        const kh = x.gpa.alloc(u64, n_layers * 32) catch return;
+        defer x.gpa.free(kh);
+        const hits = x.gpa.alloc(u64, total) catch return;
+        defer x.gpa.free(hits);
+        const wt = x.gpa.alloc(f64, total) catch return;
+        defer x.gpa.free(wt);
+        const reap = x.gpa.alloc(f64, total) catch return;
+        defer x.gpa.free(reap);
+        x.d.check(x.d.api.cuMemcpyDtoH_v2(kh.ptr, x.moe_prof_k_hist.ptr, n_layers * 32 * @sizeOf(u64)), "read moe_prof_k_hist") catch |err| {
+            std.log.err("nemochonk moe profile copy k_hist failed: {s}", .{@errorName(err)});
+            return;
+        };
+        x.d.check(x.d.api.cuMemcpyDtoH_v2(hits.ptr, x.moe_prof_hits.ptr, total * @sizeOf(u64)), "read moe_prof_hits") catch |err| {
+            std.log.err("nemochonk moe profile copy hits failed: {s}", .{@errorName(err)});
+            return;
+        };
+        x.d.check(x.d.api.cuMemcpyDtoH_v2(wt.ptr, x.moe_prof_wt.ptr, total * @sizeOf(f64)), "read moe_prof_wt") catch |err| {
+            std.log.err("nemochonk moe profile copy wt failed: {s}", .{@errorName(err)});
+            return;
+        };
+        x.d.check(x.d.api.cuMemcpyDtoH_v2(reap.ptr, x.moe_prof_reap.ptr, total * @sizeOf(f64)), "read moe_prof_reap") catch |err| {
+            std.log.err("nemochonk moe profile copy reap failed: {s}", .{@errorName(err)});
+            return;
+        };
+
+        var aw: std.Io.Writer.Allocating = .init(x.gpa);
+        defer aw.deinit();
+        const w = &aw.writer;
+        const has_mtp = n_layers > x.w.config.n_moe;
+        w.print("{{\"model\":\"mistral_large5\",\"num_experts\":{d},\"num_moe_layers\":{d},\"has_mtp\":{s},\"top_k\":{d},\"checkpoint_top_k\":{d},\"auto\":{s},\"auto_k_min\":{d},\"auto_mass\":{d:.4},\"layers\":[", .{
+            e_cnt,
+            x.w.config.n_moe,
+            if (has_mtp) "true" else "false",
+            x.sc.active_top_k,
+            x.w.config.top_k,
+            if (x.moe_auto) "true" else "false",
+            x.sc.moe_auto_k_min,
+            x.sc.moe_auto_mass,
+        }) catch return;
+        for (0..n_layers) |li| {
+            if (li > 0) w.writeByte(',') catch return;
+            const off = li * e_cnt;
+            var ln: u64 = 0;
+            var lsum: u64 = 0;
+            for (0..x.w.config.top_k) |ki| {
+                const c = kh[li * 32 + ki];
+                ln += c;
+                lsum += c * (ki + 1);
+            }
+            const lmean: f64 = if (ln > 0) @as(f64, @floatFromInt(lsum)) / @as(f64, @floatFromInt(ln)) else 0.0;
+            w.print("{{\"layer\":{d},\"mtp\":{s},\"mean_k\":{d:.4},\"k_hist\":[", .{ li, if (li >= x.w.config.n_moe) "true" else "false", lmean }) catch return;
+            for (0..x.w.config.top_k) |ki| {
+                if (ki > 0) w.writeByte(',') catch return;
+                w.print("{d}", .{kh[li * 32 + ki]}) catch return;
+            }
+            w.writeAll("],\"hits\":[") catch return;
+            for (0..e_cnt) |ei| {
+                if (ei > 0) w.writeByte(',') catch return;
+                w.print("{d}", .{hits[off + ei]}) catch return;
+            }
+            w.writeAll("],\"weight_sum\":[") catch return;
+            for (0..e_cnt) |ei| {
+                if (ei > 0) w.writeByte(',') catch return;
+                w.print("{d:.6}", .{wt[off + ei]}) catch return;
+            }
+            w.writeAll("],\"reap_sum\":[") catch return;
+            for (0..e_cnt) |ei| {
+                if (ei > 0) w.writeByte(',') catch return;
+                w.print("{d:.6}", .{reap[off + ei]}) catch return;
+            }
+            w.writeAll("]}") catch return;
+        }
+        w.writeAll("]}\n") catch return;
+
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() }) catch |err| {
+            std.log.err("nemochonk moe profile write to {s} failed: {s}", .{ path, @errorName(err) });
+            return;
+        };
+        std.log.info("nemochonk moe profile written to {s} ({d} layers x {d} experts)", .{ path, n_layers, e_cnt });
+    }
+
     pub fn deinit(x: *Backend) void {
+        if (x.moe_auto) x.logKHist("final");
+        if (x.moe_profile_path != null) x.dumpMoeProfile();
+        if (x.moe_prof_reap.len > 0) x.moe_prof_reap.free();
+        if (x.moe_prof_wt.len > 0) x.moe_prof_wt.free();
+        if (x.moe_prof_hits.len > 0) x.moe_prof_hits.free();
+        if (x.moe_prof_k_hist.len > 0) x.moe_prof_k_hist.free();
+        if (x.moe_profile_path) |pp| x.gpa.free(pp);
         x.draft_graphs.deinit();
         x.verify_graphs.deinit();
         x.gpa.destroy(x.graph_eng);
@@ -733,6 +955,12 @@ pub const Backend = struct {
             @memcpy(o.sampled[0..n], got[r0 .. r0 + n]);
             if (n > 1) @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
             l.len = l.base + n;
+        }
+        if (x.moe_auto) {
+            x.moe_verify_count += 1;
+            if (x.moe_verify_count == 25 or x.moe_verify_count % 500 == 0) {
+                x.logKHist("live");
+            }
         }
     }
 

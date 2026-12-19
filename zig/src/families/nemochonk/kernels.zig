@@ -568,7 +568,22 @@ pub const Kernels = struct {
 
     // ---- Grouped TC MXFP4 MoE ----
 
-    pub fn routeTopk(k: *const Kernels, s: Stream, logits: u64, bias: u64, idx: u64, wt: u64, r: usize, e: usize, topk: usize, scale: f32) !void {
+    pub fn routeTopk(
+        k: *const Kernels,
+        s: Stream,
+        logits: u64,
+        bias: u64,
+        idx: u64,
+        wt: u64,
+        r: usize,
+        e: usize,
+        topk: usize,
+        scale: f32,
+        auto_k_min: i32,
+        auto_mass_thresh: f32,
+        layer_idx: usize,
+        k_hist: u64,
+    ) !void {
         var a: launch.Args = .{};
         a.add(logits);
         a.add(bias);
@@ -578,6 +593,10 @@ pub const Kernels = struct {
         a.add(@as(i32, @intCast(e)));
         a.add(@as(i32, @intCast(topk)));
         a.add(scale);
+        a.add(auto_k_min);
+        a.add(auto_mass_thresh);
+        a.add(@as(i32, @intCast(layer_idx)));
+        a.add(k_hist);
         try launch.launch(k.fn_route_topk, .{ .grid = .{ .x = @intCast(r) }, .block = .{ .x = 32 } }, s, &a);
     }
 
@@ -637,7 +656,24 @@ pub const Kernels = struct {
         }
     }
 
-    pub fn moeCombineNorm(k: *const Kernels, s: Stream, pair_out: u64, wt: u64, nw: u64, out: u64, r: usize, topk: usize, d: usize, eps: f32) !void {
+    pub fn moeCombineNorm(
+        k: *const Kernels,
+        s: Stream,
+        pair_out: u64,
+        wt: u64,
+        nw: u64,
+        out: u64,
+        r: usize,
+        topk: usize,
+        d: usize,
+        eps: f32,
+        top_idx: u64,
+        e: usize,
+        layer_idx: usize,
+        hit_cnt: u64,
+        wt_sum: u64,
+        reap_sum: u64,
+    ) !void {
         var a: launch.Args = .{};
         a.add(pair_out);
         a.add(wt);
@@ -647,6 +683,12 @@ pub const Kernels = struct {
         a.add(@as(i32, @intCast(topk)));
         a.add(@as(i32, @intCast(d)));
         a.add(eps);
+        a.add(top_idx);
+        a.add(@as(i32, @intCast(e)));
+        a.add(@as(i32, @intCast(layer_idx)));
+        a.add(hit_cnt);
+        a.add(wt_sum);
+        a.add(reap_sum);
         try launch.launch(k.fn_moe_combine_norm, .{ .grid = .{ .x = @intCast(r) }, .block = .{ .x = 256 } }, s, &a);
     }
 

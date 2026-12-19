@@ -151,6 +151,8 @@ pub const flags = [_]Flag{
     .{ .name = "--device", .native = cuda_build },
     .{ .name = "--segments", .native = cuda_build },
     .{ .name = "--loops", .native = cuda_build }, // a looped model's recurrent passes (Dory: 1 to 4)
+    .{ .name = "--moe-top-k", .native = cuda_build }, // NemoChonk: override routed experts per token (1..checkpoint top_k)
+    .{ .name = "--moe-profile", .path = true, .native = cuda_build }, // NemoChonk: dump per-(layer, expert) hits/weight/REAP JSON on close
     // the native server's own: shared prompt states (a harness) kept on disk for later sessions and servers
     .{ .name = "--learn", .kind = .store_true, .native = true },
     .{ .name = "--learn-dir", .path = true, .native = true },
@@ -255,6 +257,9 @@ pub const Args = struct {
     device: ?u32 = null,
     segments: ?u32 = null,
     loops: ?u32 = null, // passes over a looped model's recurrent block (null: the checkpoint's own)
+    moe_top_k: ?u32 = null, // NemoChonk: override routed experts per token (null: checkpoint default)
+    moe_top_k_auto: bool = false, // NemoChonk: --moe-top-k auto (dynamic per-token/layer top-k)
+    moe_profile: ?[]const u8 = null, // NemoChonk: output path for MoE activation/REAP profile JSON (null: off)
     precision: ?api.Precision = null, // an NVFP4 checkpoint's math on CUDA: NVIDIA's own (checkpoint) or full precision
     mtp_drafts: ?u32 = null,
     mtp_confidence: ?f64 = null,
@@ -577,6 +582,9 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
         .device = args.device,
         .segments = args.segments,
         .loops = args.loops,
+        .moe_top_k = args.moe_top_k,
+        .moe_top_k_auto = args.moe_top_k_auto,
+        .moe_profile = args.moe_profile,
         .precision = args.precision,
         .mtp_drafts = args.mtp_drafts,
         .mtp_confidence = args.mtp_confidence,

@@ -383,6 +383,12 @@ pub const Open = struct {
     vision: ?VisionOpen = null,
     /// --loops: passes over a looped model's recurrent block (Dory's; null: the checkpoint's own count).
     loops: ?u32 = null,
+    /// --moe-top-k: override routed experts per token (NemoChonk; null: checkpoint's top_k).
+    moe_top_k: ?u32 = null,
+    /// --moe-top-k auto: per-token, per-layer dynamic top-k by cumulative sigmoid mass.
+    moe_top_k_auto: bool = false,
+    /// --moe-profile: write per-(layer, expert) hits, weight sums, and REAP gate×norm sums JSON on close (null: off).
+    moe_profile: ?[]const u8 = null,
 };
 
 /// A packed decision: a trunk (pictures expand at `at`), a branch a question, and each branch's labels (`counts`).

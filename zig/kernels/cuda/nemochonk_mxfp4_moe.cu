@@ -57,12 +57,17 @@ __device__ __forceinline__ bool beats(float v, int i, float bv, int bi) {
 }
 
 // Sigmoid + score-space bias top-k routing (E <= 1024, topk <= 32). One warp per row.
+// When auto_k_min > 0, keeps the fewest top experts (>= auto_k_min, <= topk) covering auto_mass_thresh of top-k
+// sigmoid mass, emits (-1, 0.0) for dropped slots, and renormalizes kept weights to routed_scale.
+// When k_hist != nullptr, records kept_k into k_hist[layer_idx * 32 + (kept_k - 1)].
 extern "C" __global__ void __launch_bounds__(32) nemochonk_route_sigmoid_topk(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
     int32_t* __restrict__ top_idx,
     float* __restrict__ top_wt,
-    int R, int E, int topk, float routed_scale) {
+    int R, int E, int topk, float routed_scale,
+    int auto_k_min, float auto_mass_thresh,
+    int layer_idx, unsigned long long* __restrict__ k_hist) {
     const int r = blockIdx.x;
     if (r >= R) return;
     const int lane = threadIdx.x;
@@ -107,10 +112,39 @@ extern "C" __global__ void __launch_bounds__(32) nemochonk_route_sigmoid_topk(
         if (lane == k) { mine_s = p; mine_e = bi; }
         total += p;
     }
+
+    int kept_k = topk;
+    float kept_total = total;
+    if (auto_k_min > 0 && topk > 1) {
+        const int kmin = (auto_k_min < 1) ? 1 : (auto_k_min > topk ? topk : auto_k_min);
+        const float target = total * auto_mass_thresh;
+        float cum = 0.0f;
+        int chosen = topk;
+        for (int k = 0; k < topk; ++k) {
+            const float sk = __shfl_sync(0xffffffffu, mine_s, k);
+            cum += sk;
+            if (k + 1 >= kmin && cum >= target) {
+                chosen = k + 1;
+                break;
+            }
+        }
+        kept_k = chosen;
+        kept_total = cum;
+    }
+
+    if (lane == 0 && k_hist != nullptr && kept_k >= 1 && kept_k <= 32) {
+        atomicAdd(k_hist + static_cast<size_t>(layer_idx) * 32 + (kept_k - 1), 1ULL);
+    }
+
     if (lane < topk) {
-        const float w = (total > 0.0f) ? (mine_s / total) * routed_scale : 0.0f;
-        top_idx[static_cast<size_t>(r) * topk + lane] = mine_e;
-        top_wt[static_cast<size_t>(r) * topk + lane] = w;
+        if (lane < kept_k) {
+            const float w = (kept_total > 0.0f) ? (mine_s / kept_total) * routed_scale : 0.0f;
+            top_idx[static_cast<size_t>(r) * topk + lane] = mine_e;
+            top_wt[static_cast<size_t>(r) * topk + lane] = w;
+        } else {
+            top_idx[static_cast<size_t>(r) * topk + lane] = -1;
+            top_wt[static_cast<size_t>(r) * topk + lane] = 0.0f;
+        }
     }
 }
 
@@ -181,7 +215,10 @@ extern "C" __global__ void __launch_bounds__(1024) nemochonk_moe_plan(
     cnt[tid] = 0;
     __syncthreads();
 
-    for (int p = tid; p < P; p += 1024) atomicAdd(&cnt[picks[p]], 1);
+    for (int p = tid; p < P; p += 1024) {
+        const int e = picks[p];
+        if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+    }
     __syncthreads();
 
     const int c = (tid < E) ? cnt[tid] : 0;
@@ -228,8 +265,10 @@ extern "C" __global__ void __launch_bounds__(1024) nemochonk_moe_plan(
 
     for (int p = tid; p < P; p += 1024) {
         const int e = picks[p];
-        const int pos = atomicAdd(&cur[e], 1);
-        members[pos] = p;
+        if (e >= 0 && e < E) {
+            const int pos = atomicAdd(&cur[e], 1);
+            members[pos] = p;
+        }
     }
 }
 
@@ -537,12 +576,18 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_mxfp4_w2_prefill(
 }
 
 // Deterministic top-k weighted sum + latent RMSNorm (eps = 1e-5). One block per row.
+// When hit_cnt != nullptr, also accumulates per-(layer, expert) hit count, gate-weight sum, and REAP (w * ||E(x)||_2).
 extern "C" __global__ void __launch_bounds__(256) nemochonk_moe_combine_norm(
     const float* __restrict__ pair_out,
     const float* __restrict__ top_wt,
     const __nv_bfloat16* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out,
-    int R, int topk, int D, float eps) {
+    int R, int topk, int D, float eps,
+    const int32_t* __restrict__ top_idx,
+    int E, int layer_idx,
+    unsigned long long* __restrict__ hit_cnt,
+    double* __restrict__ wt_sum,
+    double* __restrict__ reap_sum) {
     const int r = blockIdx.x;
     if (r >= R) return;
     __shared__ float smem[32];
@@ -554,7 +599,10 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_moe_combine_norm(
     float ss = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float acc = 0.0f;
-        for (int k = 0; k < topk; ++k) acc = fmaf(ws[k], base[static_cast<size_t>(k) * D + d], acc);
+        for (int k = 0; k < topk; ++k) {
+            if (ws[k] == 0.0f) continue;
+            acc = fmaf(ws[k], base[static_cast<size_t>(k) * D + d], acc);
+        }
         const float v = bf16_f32(f32_bf16(acc));
         ss += v * v;
     }
@@ -575,9 +623,44 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_moe_combine_norm(
     __nv_bfloat16* dst = out + static_cast<size_t>(r) * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float acc = 0.0f;
-        for (int k = 0; k < topk; ++k) acc = fmaf(ws[k], base[static_cast<size_t>(k) * D + d], acc);
+        for (int k = 0; k < topk; ++k) {
+            if (ws[k] == 0.0f) continue;
+            acc = fmaf(ws[k], base[static_cast<size_t>(k) * D + d], acc);
+        }
         const float v = bf16_f32(f32_bf16(acc));
         dst[d] = f32_bf16(v * inv * bf16_f32(norm_w[d]));
+    }
+    if (hit_cnt != nullptr) {
+        const size_t n_warps = blockDim.x >> 5;
+        for (int k = 0; k < topk; ++k) {
+            const float* pbase = base + static_cast<size_t>(k) * D;
+            float kss = 0.0f;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) {
+                const float pv = pbase[d];
+                kss = fmaf(pv, pv, kss);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) kss += __shfl_xor_sync(0xffffffffu, kss, off);
+            if (lane == 0) smem[warp] = kss;
+            __syncthreads();
+            if (warp == 0) {
+                float ktot = (lane < static_cast<int>(n_warps)) ? smem[lane] : 0.0f;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) ktot += __shfl_xor_sync(0xffffffffu, ktot, off);
+                if (lane == 0) {
+                    const int e = top_idx[static_cast<size_t>(r) * topk + k];
+                    if (e >= 0 && e < E) {
+                        const size_t idx = static_cast<size_t>(layer_idx) * E + e;
+                        const double w = static_cast<double>(ws[k]);
+                        const double norm = sqrt(static_cast<double>(ktot));
+                        atomicAdd(hit_cnt + idx, 1ULL);
+                        atomicAdd(wt_sum + idx, w);
+                        atomicAdd(reap_sum + idx, w * norm);
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 }
 

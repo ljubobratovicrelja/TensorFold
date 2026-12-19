@@ -171,19 +171,20 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
     try matmul(k, s, sc.dsa_attn_out.ptr, total_rows, dsa.wo, sc.mixer_out.ptr, part);
 }
 
-fn runMoe(k: *const kern.Kernels, s: Stream, c: *const cfg.Config, moe: *const wts.MoeFfn, sc: *const st.Scratch, r: usize) !void {
+fn runMoe(k: *const kern.Kernels, s: Stream, c: *const cfg.Config, moe: *const wts.MoeFfn, sc: *const st.Scratch, r: usize, moe_idx: usize) !void {
     const part = sc.qmmf_part.ptr;
     const routed_in = sc.shortcut_normed.ptr;
     const shared_in = sc.normed.ptr;
+    const top_k = if (sc.active_top_k > 0) sc.active_top_k else c.top_k;
 
     try matmulF32(k, s, routed_in, r, moe.gate, sc.router_logits.ptr, part);
-    try k.routeTopk(s, sc.router_logits.ptr, moe.router_biases, sc.top_idx.ptr, sc.top_wt.ptr, r, c.num_experts, c.top_k, c.routed_scale);
-    try k.moePlan(s, sc.top_idx.ptr, r * c.top_k, c.num_experts, if (r > 512) 64 else 16, sc.moe_members.ptr, sc.moe_items.ptr, sc.moe_counts.ptr);
+    try k.routeTopk(s, sc.router_logits.ptr, moe.router_biases, sc.top_idx.ptr, sc.top_wt.ptr, r, c.num_experts, top_k, c.routed_scale, sc.moe_auto_k_min, sc.moe_auto_mass, moe_idx, sc.moe_prof_k_hist);
+    try k.moePlan(s, sc.top_idx.ptr, r * top_k, c.num_experts, if (r > 512) 64 else 16, sc.moe_members.ptr, sc.moe_items.ptr, sc.moe_counts.ptr);
 
     try matmul(k, s, routed_in, r, moe.down_proj, sc.latent_in.ptr, part);
-    try k.mxfp4W1(s, sc.latent_in.ptr, moe.w1_packed, sc.moe_items.ptr, sc.moe_counts.ptr, sc.moe_members.ptr, sc.moe_inter.ptr, r, c.top_k, c.expert_hidden_dim, c.expert_latent_dim, c.clamp_scale);
+    try k.mxfp4W1(s, sc.latent_in.ptr, moe.w1_packed, sc.moe_items.ptr, sc.moe_counts.ptr, sc.moe_members.ptr, sc.moe_inter.ptr, r, top_k, c.expert_hidden_dim, c.expert_latent_dim, c.clamp_scale);
     try k.mxfp4W2(s, sc.moe_inter.ptr, moe.w2_packed, sc.moe_items.ptr, sc.moe_counts.ptr, sc.moe_members.ptr, sc.moe_pair_out.ptr, r, c.expert_latent_dim, c.expert_hidden_dim);
-    try k.moeCombineNorm(s, sc.moe_pair_out.ptr, sc.top_wt.ptr, moe.routed_norm, sc.latent_out.ptr, r, c.top_k, c.expert_latent_dim, c.norm_eps);
+    try k.moeCombineNorm(s, sc.moe_pair_out.ptr, sc.top_wt.ptr, moe.routed_norm, sc.latent_out.ptr, r, top_k, c.expert_latent_dim, c.norm_eps, sc.top_idx.ptr, c.num_experts, moe_idx, sc.moe_prof_hits, sc.moe_prof_wt, sc.moe_prof_reap);
     try matmul(k, s, sc.latent_out.ptr, r, moe.up_proj, sc.routed_out.ptr, part);
 
     const sh_inter = c.expert_hidden_dim * c.num_shared_experts;
@@ -215,6 +216,7 @@ pub fn runTrunkBatchDev(
     try k.embedWide(s, ids_dev, w.tok_embeddings, sc.streams.ptr, total_rows, c.dim, c.num_residuals);
     if (img.src != 0) try img.tower.?.splice(s, img.features, img.src, sc.streams.ptr, total_rows, c.dim, c.num_residuals);
 
+    var moe_idx: usize = 0;
     for (w.blocks) |*b| {
         if (b.ffn == .moe) {
             try k.wideReadNorm(s, sc.streams.ptr, b.ffn.moe.shortcut_read_logit, b.ffn.moe.shortcut_pre_norm, sc.shortcut_normed.ptr, total_rows, c.dim, c.num_residuals, c.norm_eps);
@@ -236,7 +238,8 @@ pub fn runTrunkBatchDev(
                     try k.wideWrite(s, sc.streams.ptr, sc.ffn_out.ptr, 0, fc.write_logit, fc.ret_logit, total_rows, c.dim, c.num_residuals, c.max_forget);
                 },
                 .moe => |*moe| {
-                    try runMoe(k, s, c, moe, sc, total_rows);
+                    try runMoe(k, s, c, moe, sc, total_rows, moe_idx);
+                    moe_idx += 1;
                     try k.wideWrite(s, sc.streams.ptr, sc.ffn_out.ptr, sc.routed_out.ptr, fc.write_logit, fc.ret_logit, total_rows, c.dim, c.num_residuals, c.max_forget);
                 },
                 .none => {},
@@ -311,7 +314,7 @@ pub fn runMtpBatchDev(
     if (hidden_out == 0 and logits_dst == 0) return;
 
     try k.rmsNormAdd(s, sc.mixer_out.ptr, sc.mtp_res.ptr, mtp.ffn_norm, sc.normed.ptr, total_rows, c.dim, c.norm_eps);
-    try runMoe(k, s, c, &mtp.moe, sc, total_rows);
+    try runMoe(k, s, c, &mtp.moe, sc, total_rows, c.n_moe);
     try k.addBf16(s, sc.ffn_out.ptr, sc.routed_out.ptr, sc.ffn_out.ptr, total_rows * c.dim);
     const dst_h = if (hidden_out != 0) hidden_out else sc.mtp_res.ptr;
     try k.rmsNormAdd(s, sc.ffn_out.ptr, sc.mtp_res.ptr, mtp.norm, dst_h, total_rows, c.dim, c.norm_eps);

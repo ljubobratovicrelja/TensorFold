@@ -229,6 +229,15 @@ pub const Scratch = struct {
     argmax_part: DeviceBuffer, // [decode_batch_rows * 32 * 12] B for 32-CTA parallel argmax+prob
     dsa_pos_dev: DeviceBuffer, // [3 * max_lanes] i32 device pos0 tables for CUDA graphs
 
+    // Runtime MoE overrides (zero = disabled / use checkpoint default)
+    active_top_k: usize = 0,
+    moe_auto_k_min: i32 = 0,
+    moe_auto_mass: f32 = 0.0,
+    moe_prof_k_hist: u64 = 0,
+    moe_prof_hits: u64 = 0,
+    moe_prof_wt: u64 = 0,
+    moe_prof_reap: u64 = 0,
+
     pub fn gdpProjWidth(c: *const cfg.Config) usize {
         return c.gdpConvDim() + c.gdpGateDim() + c.gdp_v_heads + c.gdp_v_heads * c.gdp_householder;
     }
@@ -250,6 +259,13 @@ pub const Scratch = struct {
         var sc: Scratch = undefined;
         sc.max_rows = r;
         sc.score_len = init_sc;
+        sc.active_top_k = c.top_k;
+        sc.moe_auto_k_min = 0;
+        sc.moe_auto_mass = 0.0;
+        sc.moe_prof_k_hist = 0;
+        sc.moe_prof_hits = 0;
+        sc.moe_prof_wt = 0;
+        sc.moe_prof_reap = 0;
         sc.ids = try DeviceBuffer.alloc(d, r * 4);
         errdefer sc.ids.free();
         sc.streams = try DeviceBuffer.alloc(d, r * c.num_residuals * c.dim * 2);

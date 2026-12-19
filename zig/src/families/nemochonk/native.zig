@@ -32,6 +32,9 @@ pub const Options = struct {
     room: ?Room = null,
     vision: ?vision.Limits = null,
     kv8: bool = false,
+    moe_top_k: ?u32 = null,
+    moe_top_k_auto: bool = false,
+    moe_profile: ?[]const u8 = null,
 };
 
 pub const Loaded = struct {
@@ -87,6 +90,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer own.s.deinit();
     own.w = try wts.load(gpa, io, ctx.d, &own.k, own.s, dir, o.drafts);
     errdefer own.w.deinit();
+    if (o.moe_top_k) |tk| {
+        if (tk == 0 or tk > own.w.config.top_k) return error.BadMoeTopK;
+    }
 
     const context = @min(o.context, own.w.config.max_position_embeddings);
     const has_mtp = o.drafts and own.w.mtp != null;
@@ -103,7 +109,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const room: u64 = if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64);
     const n = try fit(room, o.lanes, o.lanes_fixed, per_slot, scratch_est);
 
-    own.b = try be.Backend.init(gpa, ctx.d, &own.w, &own.k, own.s, context, n, o.drafts, o.mtp_drafts, own.vt, if (o.vision) |v| v.image_tokens else 0, o.kv8);
+    own.b = try be.Backend.init(gpa, io, ctx.d, &own.w, &own.k, own.s, context, n, o.drafts, o.mtp_drafts, own.vt, if (o.vision) |v| v.image_tokens else 0, o.kv8, o.moe_top_k, o.moe_top_k_auto, o.moe_profile);
     errdefer own.b.deinit();
     return .{
         .backend = own.b.backend(),
@@ -154,6 +160,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.ParallelPastRound => "--parallel: NemoChonk on CUDA holds at most 8 concurrent streams",
         error.ParallelPastMemory => "--parallel: the CUDA memory budget fits fewer NemoChonk streams than asked; lower --parallel or --context",
         error.NoStreamFits => "the CUDA memory budget fits no NemoChonk stream after the weights: lower --context or free device memory",
+        error.BadMoeTopK => "--moe-top-k: NemoChonk expects a routed expert count between 1 and the checkpoint's top_k (10)",
         else => null,
     };
 }

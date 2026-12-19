@@ -48,6 +48,9 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
     if (@hasField(F.Options, "indexer_top_k")) opts.indexer_top_k = o.indexer_top_k;
     if (@hasField(F.Options, "prompt_int8")) opts.prompt_int8 = o.prompt_int8;
     if (@hasField(F.Options, "loops")) opts.loops = o.loops;
+    if (@hasField(F.Options, "moe_top_k")) opts.moe_top_k = o.moe_top_k;
+    if (@hasField(F.Options, "moe_top_k_auto")) opts.moe_top_k_auto = o.moe_top_k_auto;
+    if (@hasField(F.Options, "moe_profile")) opts.moe_profile = o.moe_profile;
     if (@hasField(F.Options, "learn_conversations")) opts.learn_conversations = o.learn_conversations;
     return true;
 }

@@ -67,6 +67,8 @@ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
     if (o.kv16k and !(@hasDecl(F, "Options") and @hasField(F.Options, "kv16k"))) return "--kv-cache k16v8: this CUDA family does not support asymmetric k16v8 caches; serve with fp8 or bf16";
     if (o.prompt_int8 and !(@hasDecl(F, "Options") and @hasField(F.Options, "prompt_int8"))) return "--prompt-precision int8: this CUDA family's prompt matmuls take bf16 inputs; serve without it";
     if (o.loops != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "loops"))) return "--loops sets a looped model's recurrent passes (Dory's): this CUDA family has none; serve without it";
+    if ((o.moe_top_k != null or o.moe_top_k_auto) and !(@hasDecl(F, "Options") and @hasField(F.Options, "moe_top_k"))) return "--moe-top-k: this CUDA family does not support runtime MoE top-k override; serve without it";
+    if (o.moe_profile != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "moe_profile"))) return "--moe-profile: this CUDA family does not support MoE activation profiling; serve without it";
     if (o.prompt_cache_gib != null and @import("cuda_kv_pool.zig").keepsNoPrompts(F)) return no_prompts;
     return null;
 }
