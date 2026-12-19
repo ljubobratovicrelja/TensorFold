@@ -517,6 +517,7 @@ pub const Kernels = struct {
     }
 
     pub fn dsaIndexerLanes(k: *const Kernels, s: Stream, q_idx: u64, w_buf: u64, w_off: usize, w_stride: usize, scores: u64, h_idx: usize, max_len: usize, max_rows: usize, dl: DsaLanes) !void {
+        _ = max_rows;
         var a: launch.Args = .{};
         a.add(q_idx);
         a.add(w_buf);
@@ -526,7 +527,7 @@ pub const Kernels = struct {
         a.add(@as(i32, @intCast(h_idx)));
         a.add(@as(i32, @intCast(max_len)));
         a.add(dl);
-        try launch.launch(k.fn_dsa_indexer_lanes, .{ .grid = .{ .x = cdiv(max_len, 4), .y = @intCast(max_rows), .z = @intCast(dl.n) }, .block = .{ .x = 128 } }, s, &a);
+        try launch.launch(k.fn_dsa_indexer_lanes, .{ .grid = .{ .x = cdiv(max_len, 4), .y = @intCast(dl.n), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
     }
 
     pub fn dsaTopkLanes(k: *const Kernels, s: Stream, scores: u64, topk_idx: u64, topk: usize, max_len: usize, max_rows: usize, dl: DsaLanes) !void {

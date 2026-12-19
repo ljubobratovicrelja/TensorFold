@@ -254,20 +254,22 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_indexer_lanes(
     int H_idx, int max_len,
     const DsaLanes lanes) {
     constexpr int D = 128;
-    const int r_local = blockIdx.y;
-    const int li = blockIdx.z;
+    const int li = blockIdx.y;
     if (li >= lanes.n) return;
     const DsaLane& ln = lanes.l[li];
-    if (r_local >= ln.rows) return;
+    if (ln.rows <= 0) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int j = blockIdx.x * 4 + warp;
     if (j >= max_len) return;
 
-    const int r = ln.row0 + r_local;
-    const int pos = lane_pos0(lanes, li) + r_local;
-    if (j > pos) {
-        if (lane == 0) scores[static_cast<size_t>(r) * max_len + j] = -INFINITY;
+    const int pos0 = lane_pos0(lanes, li);
+    if (j > pos0 + ln.rows - 1) {
+        if (lane == 0) {
+            for (int r_local = 0; r_local < ln.rows; ++r_local) {
+                scores[static_cast<size_t>(ln.row0 + r_local) * max_len + j] = -INFINITY;
+            }
+        }
         return;
     }
 
@@ -277,20 +279,27 @@ extern "C" __global__ void __launch_bounds__(128) nemochonk_dsa_indexer_lanes(
     const __nv_bfloat162 kb = *reinterpret_cast<const __nv_bfloat162*>(&k2.y);
     const float kv0 = __low2float(ka), kv1 = __high2float(ka), kv2 = __low2float(kb), kv3 = __high2float(kb);
 
-    float total = 0.0f;
-    for (int h = 0; h < H_idx; ++h) {
-        const uint2 q2 = *reinterpret_cast<const uint2*>(q_idx + (static_cast<size_t>(r) * H_idx + h) * D + lane * 4);
-        const __nv_bfloat162 qa = *reinterpret_cast<const __nv_bfloat162*>(&q2.x);
-        const __nv_bfloat162 qb = *reinterpret_cast<const __nv_bfloat162*>(&q2.y);
-        float dot = __low2float(qa) * kv0 + __high2float(qa) * kv1 + __low2float(qb) * kv2 + __high2float(qb) * kv3;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-        if (lane == 0) {
-            const float rel = dot > 0.0f ? dot : 0.0f;
-            total = fmaf(bf16_f32(w_buf[static_cast<size_t>(r) * w_stride + w_off + h]) * scale, rel, total);
+    for (int r_local = 0; r_local < ln.rows; ++r_local) {
+        const int r = ln.row0 + r_local;
+        if (j > pos0 + r_local) {
+            if (lane == 0) scores[static_cast<size_t>(r) * max_len + j] = -INFINITY;
+            continue;
         }
+        float total = 0.0f;
+        for (int h = 0; h < H_idx; ++h) {
+            const uint2 q2 = *reinterpret_cast<const uint2*>(q_idx + (static_cast<size_t>(r) * H_idx + h) * D + lane * 4);
+            const __nv_bfloat162 qa = *reinterpret_cast<const __nv_bfloat162*>(&q2.x);
+            const __nv_bfloat162 qb = *reinterpret_cast<const __nv_bfloat162*>(&q2.y);
+            float dot = __low2float(qa) * kv0 + __high2float(qa) * kv1 + __low2float(qb) * kv2 + __high2float(qb) * kv3;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            if (lane == 0) {
+                const float rel = dot > 0.0f ? dot : 0.0f;
+                total = fmaf(bf16_f32(w_buf[static_cast<size_t>(r) * w_stride + w_off + h]) * scale, rel, total);
+            }
+        }
+        if (lane == 0) scores[static_cast<size_t>(r) * max_len + j] = total;
     }
-    if (lane == 0) scores[static_cast<size_t>(r) * max_len + j] = total;
 }
 
 __device__ __forceinline__ uint32_t float_to_order(float x) {

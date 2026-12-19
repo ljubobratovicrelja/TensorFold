@@ -15,7 +15,7 @@ const Stream = lanes.Stream;
 
 pub const prompt_rows = st.prompt_rows;
 pub const max_window = st.decode_rows;
-const cobatch_pf_rows: usize = 1920;
+const cobatch_pf_rows: usize = 256;
 const ring: usize = 512;
 
 const PendingPrefill = struct {
@@ -164,9 +164,9 @@ pub const Backend = struct {
         const graph_eng = try gpa.create(cuda.graph_cache.CudaEngine);
         errdefer gpa.destroy(graph_eng);
         graph_eng.* = .{ .d = d };
-        var vg = cuda.graph_cache.Cache(VerifyKey).init(gpa, graph_eng.engine(), .{ .max = 64, .hold = true });
+        var vg = cuda.graph_cache.Cache(VerifyKey).init(gpa, graph_eng.engine(), .{ .max = 512, .hold = true });
         vg.name = "nemochonk-verify";
-        var dg = cuda.graph_cache.Cache(DraftKey).init(gpa, graph_eng.engine(), .{ .max = 64, .hold = true });
+        var dg = cuda.graph_cache.Cache(DraftKey).init(gpa, graph_eng.engine(), .{ .max = 512, .hold = true });
         dg.name = "nemochonk-draft";
 
         const cap_depth: u32 = @intCast(@min(st.max_snap, max_window - 1));
@@ -489,24 +489,14 @@ pub const Backend = struct {
         const going = if (x.lanes_map.getPtr(s)) |l| l.fill != null else false;
         const l = if (going) x.lanes_map.getPtr(s).? else try x.opening(s);
         errdefer x.dropLane(s);
-        const p = s.prompt();
-        const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
-        if (s.images.len == 0 and x.hasActiveDecoders(s)) {
-            const max_step: usize = if (cap > 0) @min(@as(usize, cap), cobatch_pf_rows) else cobatch_pf_rows;
-            var end = @min(p.len, at + max_step);
-            var hit_mark = false;
-            for (s.reuse.marks) |mk| if (mk > at and mk <= end) {
-                end = mk;
-                hit_mark = true;
-            };
-            if (end < p.len and !hit_mark) {
-                x.pending_prefill = .{ .stream = s, .at = at, .end = end };
-                s.fill_at.store(@intCast(end), .monotonic);
-                return false;
-            }
-        }
-        return x.chunk(s, l, cap);
+        // Run prefill chunks directly so LaneHost's --decode-share wall-time accounting works.
+        // Cap chunk size to 512 rows when active decoders exist so decode interleaves smoothly (~200 ms chunks).
+        const has_dec = x.hasActiveDecoders(s);
+        const eff_cap: u32 = if (has_dec) (if (cap > 0) @min(cap, 512) else 512) else cap;
+        const done = try x.chunk(s, l, eff_cap);
+        if (has_dec) try x.s.synchronize();
+        return done;
     }
 
     fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
