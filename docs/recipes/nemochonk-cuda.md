@@ -102,8 +102,36 @@ Single-lane spot checks:
 | Factual (RMSNorm vs LayerNorm) | 326 tok | 56.8 | 181 / 388 (46.6%) |
 | Code (`merge_intervals`) | 777 tok | 76.1 | 527 / 845 (62.4%) |
 
+## Stage profiling (`TF_NEMOCHONK_STAGE_TIMING=1`)
+
+Setting `TF_NEMOCHONK_STAGE_TIMING=1` enables asynchronous CUDA-event stage timing (`StageTimer` in `state.zig` / `forward.zig`; runs eager mode outside CUDA graphs, zero overhead when off). Logs per-bucket breakdowns (`decode(<=16)`, `batch(17..64)`, `prefill(>64)`) to stderr/journalctl at verify round 10, every 50 rounds, and on shutdown.
+
+## GDP NVFP4 with BF16 MSE alignment (`TF_NEMOCHONK_GDP_NVFP4=1`)
+
+When `TF_NEMOCHONK_GDP_NVFP4=1` is set (takes precedence over `TF_NEMOCHONK_GDP_MXFP8=1`), the 32 GDP linear-attention projections (`w_in`, `wo`) are quantized from BF16 to NVFP4 at load with:
+
+- Per-tensor `global_scale = max(|W|) / (6.0 * 448.0)` computed directly from the raw BF16 weights.
+- Per-block (16-element) MSE scale alignment in `nemochonk_quant_nvfp4_bf16` over `{0.70, 0.76, 0.82, 0.88, 0.94, 1.00, 1.06, 1.12}` minimizing `∑(w_bf16 - dequant(w_nvfp4))²`.
+
+### Measured A/B: GDP `MXFP8` vs `NVFP4 (MSE)` (GB10, `sm_121`, eager mode, `--moe-top-k auto`, `--kv-cache fp8`, MTP-3)
+
+| Metric | GDP `MXFP8` | GDP `NVFP4 (MSE)` | Delta |
+|---|---:|---:|---:|
+| Weights VRAM | 53.92 GiB | **53.06 GiB** | **−0.86 GiB** |
+| Decode `gdp_proj` (`≤16` rows) | 9.40 ms | **5.41 ms** | **−3.99 ms (−42.4%)** |
+| Decode trunk total (`≤16` rows) | 35.58 ms | **31.04 ms** | **−4.54 ms (−12.8%)** |
+| Batch `gdp_proj` (`17..64` rows) | 10.00 ms | **6.42 ms** | **−3.58 ms (−35.8%)** |
+| Batch trunk total (`17..64` rows) | 54.64 ms | **51.81 ms** | **−2.83 ms (−5.2%)** |
+| Prefill `gdp_proj` (`avg=1639`) | 109.68 ms | 111.87 ms | +2.19 ms (+2.0%) |
+| `auto-k` trunk mean | 4.66–4.80 | 4.69 | No routing drift |
+
+Other major decode stages (`≤16` rows, `NVFP4 (MSE)`): `moe_mxfp4=7.86ms (25.3%)`, `lm_head=4.11ms (13.2%)`, `moe_shared=4.06ms (13.1%)`, `embed_res=1.99ms (6.4%)`, `moe_latent=1.49ms (4.8%)`, `dense_ffn=1.47ms (4.7%)`, `dsa_proj=1.27ms (4.1%)`, `moe_route=1.27ms (4.1%)`, `gdp_kern=1.05ms (3.4%)`, `moe_combine=0.61ms (2.0%)`, `dsa_attn=0.47ms (1.5%)`, `mtp_call=0.79ms/call`.
+
+In prefill (`avg=1639` rows): `moe_mxfp4=142.86ms (27.4%)`, `gdp_proj=111.87ms (21.5%)`, `gdp_kern=83.14ms (16.0%)`, `moe_shared=45.64ms (8.8%)`, `embed_res=44.55ms (8.5%)`, `dsa_attn=40.32ms (7.7%)`.
+
 ## Files changed
 
 - `zig/kernels/cuda/nemochonk_mxfp4_moe.cu` — dynamic top-k + `k_hist` in `nemochonk_route_sigmoid_topk`, `-1` skip in `nemochonk_moe_plan`, `ws[k] == 0.0f` guard + optional REAP accumulation in `nemochonk_moe_combine_norm`.
-- `zig/src/families/nemochonk/{kernels,state,forward,backend,native}.zig` — runtime `active_top_k`, auto parameters, profiling buffers, periodic `journalctl` logging, and JSON export on `deinit()`.
+- `zig/kernels/cuda/nemochonk_wide_res.cu` — optional per-block BF16 MSE scale alignment in `nemochonk_quant_nvfp4_bf16`.
+- `zig/src/families/nemochonk/{kernels,state,forward,backend,native,weights}.zig` — runtime `active_top_k`, auto parameters, profiling buffers, periodic `journalctl` logging, JSON export on `deinit()`, `StageTimer` (`TF_NEMOCHONK_STAGE_TIMING=1`), and `TF_NEMOCHONK_GDP_NVFP4=1` with per-tensor `global_scale`.
 - `zig/src/core/engine_api.zig`, `zig/src/server/{cli,cli_gpu_flags}.zig`, `zig/src/native/{cuda_options,cuda_refusal}.zig` — `--moe-top-k <N|auto>` and `--moe-profile <PATH>` plumbing and non-NemoChonk refusals.

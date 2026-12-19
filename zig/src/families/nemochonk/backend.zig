@@ -128,6 +128,8 @@ pub const Backend = struct {
     moe_prof_layers: usize = 0,
     moe_auto: bool = false,
     moe_verify_count: u64 = 0,
+    stage_timer: ?*st.StageTimer = null,
+    stage_verify_count: u64 = 0,
     moe_prof_k_hist: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
     moe_prof_hits: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
     moe_prof_wt: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 },
@@ -229,6 +231,20 @@ pub const Backend = struct {
             sc.moe_prof_reap = prof_reap.ptr;
         }
         if (moe_top_k_auto or moe_profile != null) try s.synchronize();
+        const stage_timing_on = envInt("TF_NEMOCHONK_STAGE_TIMING", 0) != 0;
+        var stage_timer: ?*st.StageTimer = null;
+        errdefer if (stage_timer) |tm| {
+            tm.deinit();
+            gpa.destroy(tm);
+        };
+        if (stage_timing_on) {
+            const tm = try gpa.create(st.StageTimer);
+            errdefer gpa.destroy(tm);
+            tm.* = try st.StageTimer.init(d);
+            stage_timer = tm;
+            sc.stage_timer = tm;
+            std.log.info("nemochonk stage-timing: ENABLED (eager mode, CUDA events)", .{});
+        }
         if (moe_top_k_auto) {
             std.log.info("nemochonk moe: top_k=auto (k_min={d} k_max={d} mass={d:.2}) profile={s}", .{
                 auto_k_min,
@@ -279,6 +295,7 @@ pub const Backend = struct {
             .moe_profile_path = prof_path_owned,
             .moe_prof_layers = if (prof_k_hist.len > 0) prof_layers else 0,
             .moe_auto = moe_top_k_auto,
+            .stage_timer = stage_timer,
             .moe_prof_k_hist = prof_k_hist,
             .moe_prof_hits = prof_hits,
             .moe_prof_wt = prof_wt,
@@ -423,8 +440,13 @@ pub const Backend = struct {
     }
 
     pub fn deinit(x: *Backend) void {
+        if (x.stage_timer) |tm| tm.log(x.gpa, "final");
         if (x.moe_auto) x.logKHist("final");
         if (x.moe_profile_path != null) x.dumpMoeProfile();
+        if (x.stage_timer) |tm| {
+            tm.deinit();
+            x.gpa.destroy(tm);
+        }
         if (x.moe_prof_reap.len > 0) x.moe_prof_reap.free();
         if (x.moe_prof_wt.len > 0) x.moe_prof_wt.free();
         if (x.moe_prof_hits.len > 0) x.moe_prof_hits.free();
@@ -943,7 +965,11 @@ pub const Backend = struct {
                 .gcfg = .{ .pos_buf = pos_dev, .pos_offset = 0, .score_bucket = bucket, .n_splits = n_splits },
             };
             const fp = x.sc.dsa_scores.ptr;
-            _ = try x.verify_graphs.run(key, x.s, fp, .{ .ctx = &vctx, .run = VerifyCtx.run });
+            if (x.stage_timer != null) {
+                try VerifyCtx.run(&vctx, x.s);
+            } else {
+                _ = try x.verify_graphs.run(key, x.s, fp, .{ .ctx = &vctx, .run = VerifyCtx.run });
+            }
         }
 
         var got: [st.decode_batch_rows]u32 = undefined;
@@ -955,6 +981,12 @@ pub const Backend = struct {
             @memcpy(o.sampled[0..n], got[r0 .. r0 + n]);
             if (n > 1) @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
             l.len = l.base + n;
+        }
+        if (x.stage_timer) |tm| {
+            x.stage_verify_count += 1;
+            if (x.stage_verify_count == 10 or x.stage_verify_count % 50 == 0) {
+                tm.log(x.gpa, "live");
+            }
         }
         if (x.moe_auto) {
             x.moe_verify_count += 1;
@@ -1114,7 +1146,11 @@ pub const Backend = struct {
             .n_splits = n_splits,
         };
         const fp = x.sc.dsa_scores.ptr;
-        _ = try x.draft_graphs.run(key, x.s, fp, .{ .ctx = &dctx, .run = DraftCtx.run });
+        if (x.stage_timer != null) {
+            try DraftCtx.run(&dctx, x.s);
+        } else {
+            _ = try x.draft_graphs.run(key, x.s, fp, .{ .ctx = &dctx, .run = DraftCtx.run });
+        }
 
         for (0..n_active) |i| active_lanes[i].mtp_len += abs_batch[i].rows;
         if (max_depth == 0) return;

@@ -83,6 +83,7 @@ pub const Weights = struct {
     output_mxfp8: ?QWeight = null, // fast verify rank (rescored exactly with output BF16)
     output_nvfp4: ?QWeight = null, // fast MTP draft head (1.98ms)
     gdp_mxfp8: bool = false,
+    gdp_nvfp4: bool = false,
     wide_readout_logit: u64 = 0,
     final_norm: u64 = 0,
     blocks: []BlockWeights = &.{},
@@ -158,6 +159,7 @@ const Loader = struct {
     w: *Weights,
     st: Stage,
     gdp_mxfp8: bool,
+    gdp_nvfp4: bool,
 
     fn htod(l: *Loader, dst: u64, bytes: []const u8) !void {
         try l.d.check(l.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, l.s.handle), "htod weight");
@@ -193,12 +195,23 @@ const Loader = struct {
         return cuda.mxfp8.weight(dc.ptr, ds.ptr, n, cols);
     }
 
-    fn packNvfp4Gpu(l: *Loader, raw_dev: u64, n: usize, cols: usize) !QWeight {
+    fn maxAbsBf16(bytes: []const u8) f32 {
+        var amax: f32 = 0.0;
+        var i: usize = 0;
+        while (i + 1 < bytes.len) : (i += 2) {
+            const raw: u16 = @as(u16, bytes[i]) | (@as(u16, bytes[i + 1]) << 8);
+            const f: f32 = @bitCast(@as(u32, raw & 0x7FFF) << 16);
+            if (f > amax and std.math.isFinite(f)) amax = f;
+        }
+        return amax;
+    }
+
+    fn packNvfp4Gpu(l: *Loader, raw_dev: u64, n: usize, cols: usize, max_abs: f32, mse_align: bool) !QWeight {
         const npad = cuda.nvfp4.padded(n);
-        const gs: f32 = 1.0 / 1024.0;
+        const gs: f32 = if (max_abs > 0.0) @max(max_abs / (6.0 * 448.0), 1e-12) else (1.0 / 1024.0);
         const raw_c = try l.st.ensure(&l.st.tmp_c, n * (cols / 2));
         const raw_s = try l.st.ensure(&l.st.tmp_s, n * (cols / 16));
-        try l.k.quantNvfp4Bf16(l.s, raw_dev, raw_c, raw_s, gs, n, cols);
+        try l.k.quantNvfp4Bf16(l.s, raw_dev, raw_c, raw_s, gs, n, cols, mse_align);
         const dw = try l.w.alloc(l.d, (npad / 64) * (cols / 64) * 512 * 4);
         const ds = try l.w.alloc(l.d, npad * (cols / 16));
         try l.k.packNvfp4(l.s, raw_c, raw_s, dw.ptr, ds.ptr, n, cols);
@@ -206,12 +219,13 @@ const Loader = struct {
         return cuda.nvfp4.weight(dw.ptr, ds.ptr, gs, n, cols);
     }
 
-    fn loadLinearOpt(l: *Loader, prefix: []const u8, n: usize, cols: usize, force_mxfp8: bool) !QWeight {
+    fn loadLinearOpt(l: *Loader, prefix: []const u8, n: usize, cols: usize, force_mxfp8: bool, force_nvfp4: bool) !QWeight {
         var sbuf: [192]u8 = undefined;
         const wname = try std.fmt.bufPrint(&sbuf, "{s}.weight", .{prefix});
         const wt = try l.ck.expect(wname, .bf16, &.{ n, cols });
         const raw_dev = try l.st.ensure(&l.st.raw, wt.bytes.len);
         try l.htod(raw_dev, wt.bytes);
+        if (force_nvfp4) return l.packNvfp4Gpu(raw_dev, n, cols, maxAbsBf16(wt.bytes), true);
 
         var qbuf: [192]u8 = undefined;
         const qname = try std.fmt.bufPrint(&qbuf, "{s}.qscale_weight", .{prefix});
@@ -227,16 +241,16 @@ const Loader = struct {
 
     fn loadLinear(l: *Loader, comptime fmt: []const u8, args: anytype, n: usize, cols: usize) !QWeight {
         var buf: [192]u8 = undefined;
-        return l.loadLinearOpt(try std.fmt.bufPrint(&buf, fmt, args), n, cols, false);
+        return l.loadLinearOpt(try std.fmt.bufPrint(&buf, fmt, args), n, cols, false, false);
     }
 
     /// Fuse multiple row-major [n_i, cols] projections into one [sum(n_i), cols] QWeight on GPU.
-    fn loadFused(l: *Loader, prefixes: []const []const u8, ns: []const usize, cols: usize, force_mxfp8: bool) !QWeight {
+    fn loadFused(l: *Loader, prefixes: []const []const u8, ns: []const usize, cols: usize, force_mxfp8: bool, force_nvfp4: bool) !QWeight {
         var total_n: usize = 0;
         for (ns) |ni| total_n += ni;
         const raw_dev = try l.st.ensure(&l.st.raw, total_n * cols * 2);
 
-        var all_qscale = true;
+        var all_qscale = !force_nvfp4;
         var qbuf: [192]u8 = undefined;
         for (prefixes) |p| {
             const qn = try std.fmt.bufPrint(&qbuf, "{s}.qscale_weight", .{p});
@@ -248,11 +262,13 @@ const Loader = struct {
         const qs_dev: u64 = if (all_qscale) try l.st.ensure(&l.st.aux, total_n * (cols / 32) * 4) else 0;
 
         var row_off: usize = 0;
+        var max_abs: f32 = 0.0;
         var wbuf: [192]u8 = undefined;
         for (prefixes, ns) |p, ni| {
             const wn = try std.fmt.bufPrint(&wbuf, "{s}.weight", .{p});
             const wt = try l.ck.expect(wn, .bf16, &.{ ni, cols });
             try l.htod(raw_dev + row_off * cols * 2, wt.bytes);
+            if (force_nvfp4) max_abs = @max(max_abs, maxAbsBf16(wt.bytes));
             if (all_qscale) {
                 const qn = try std.fmt.bufPrint(&qbuf, "{s}.qscale_weight", .{p});
                 const qs = try l.ck.expect(qn, .f32, &.{ ni, cols / 32 });
@@ -260,6 +276,7 @@ const Loader = struct {
             }
             row_off += ni;
         }
+        if (force_nvfp4) return l.packNvfp4Gpu(raw_dev, total_n, cols, max_abs, true);
         if (all_qscale) return l.packMxfp8Gpu(raw_dev, qs_dev, total_n, cols);
         if (force_mxfp8) return l.packMxfp8Gpu(raw_dev, 0, total_n, cols);
         return l.packBf16Gpu(raw_dev, total_n, cols);
@@ -299,8 +316,8 @@ const Loader = struct {
             c.gdp_v_heads,
             c.gdp_v_heads * c.gdp_householder,
         };
-        const w_in = try l.loadFused(&pfxs, &ns, c.dim, l.gdp_mxfp8);
-        const wo = try l.loadLinearOpt(try std.fmt.bufPrint(&bo, "layers.{d}.attention.wo", .{sub}), c.dim, c.gdpGateDim(), l.gdp_mxfp8);
+        const w_in = try l.loadFused(&pfxs, &ns, c.dim, l.gdp_mxfp8, l.gdp_nvfp4);
+        const wo = try l.loadLinearOpt(try std.fmt.bufPrint(&bo, "layers.{d}.attention.wo", .{sub}), c.dim, c.gdpGateDim(), l.gdp_mxfp8, l.gdp_nvfp4);
 
         // Fuse q_conv1d | k_conv1d | v_conv1d into contiguous [conv_dim, 4] BF16.
         const conv_buf = try l.w.alloc(l.d, c.gdpConvDim() * c.gdp_conv_kernel * 2);
@@ -337,7 +354,7 @@ const Loader = struct {
             try std.fmt.bufPrint(&b2, "{s}.attention.wv", .{prefix}),
         };
         const qkv_ns = [_]usize{ q_dim, kv_dim, kv_dim };
-        const wqkv = try l.loadFused(&qkv_pfxs, &qkv_ns, c.dim, false);
+        const wqkv = try l.loadFused(&qkv_pfxs, &qkv_ns, c.dim, false, false);
 
         var bi0: [128]u8 = undefined;
         var bi1: [128]u8 = undefined;
@@ -346,7 +363,7 @@ const Loader = struct {
             try std.fmt.bufPrint(&bi1, "{s}.attention.indexer.weights_proj", .{prefix}),
         };
         const idx_ns = [_]usize{ c.dsa_idx_dim, c.dsa_idx_heads };
-        const idx_wkw = try l.loadFused(&idx_pfxs, &idx_ns, c.dim, false);
+        const idx_wkw = try l.loadFused(&idx_pfxs, &idx_ns, c.dim, false, false);
 
         return .{
             .wqkv = wqkv,
@@ -425,10 +442,11 @@ pub fn load(gpa: Allocator, io: std.Io, d: *const cuda.Driver, k: *const kern.Ke
     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
 
-    const gdp_mxfp8 = envBool("TF_NEMOCHONK_GDP_MXFP8");
+    const gdp_nvfp4 = envBool("TF_NEMOCHONK_GDP_NVFP4");
+    const gdp_mxfp8 = !gdp_nvfp4 and envBool("TF_NEMOCHONK_GDP_MXFP8");
     const disable_fast_head = envBool("TF_NEMOCHONK_EXACT_BF16_HEAD");
 
-    var w: Weights = .{ .gpa = gpa, .config = config, .gdp_mxfp8 = gdp_mxfp8 };
+    var w: Weights = .{ .gpa = gpa, .config = config, .gdp_mxfp8 = gdp_mxfp8, .gdp_nvfp4 = gdp_nvfp4 };
     errdefer w.deinit();
 
     var l: Loader = .{
@@ -440,6 +458,7 @@ pub fn load(gpa: Allocator, io: std.Io, d: *const cuda.Driver, k: *const kern.Ke
         .w = &w,
         .st = .{ .d = d },
         .gdp_mxfp8 = gdp_mxfp8,
+        .gdp_nvfp4 = gdp_nvfp4,
     };
     defer l.st.deinit();
 
@@ -453,7 +472,7 @@ pub fn load(gpa: Allocator, io: std.Io, d: *const cuda.Driver, k: *const kern.Ke
         if (!disable_fast_head and config.vocab_size >= 16384) {
             w.output_mxfp8 = try l.packMxfp8Gpu(raw_dev, 0, config.vocab_size, config.dim);
             if (load_mtp and config.has_mtp) {
-                w.output_nvfp4 = try l.packNvfp4Gpu(raw_dev, config.vocab_size, config.dim);
+                w.output_nvfp4 = try l.packNvfp4Gpu(raw_dev, config.vocab_size, config.dim, 0.0, false);
             }
         }
     }
@@ -506,7 +525,7 @@ pub fn load(gpa: Allocator, io: std.Io, d: *const cuda.Driver, k: *const kern.Ke
     std.log.info("nemochonk: loaded {d} blocks ({d} GDP{s}, {d} DSA, {d} MoE, {d} dense){s}{s} in {d:.2} GiB", .{
         w.blocks.len,
         config.n_gdp,
-        if (gdp_mxfp8) " mxfp8" else " bf16",
+        if (gdp_nvfp4) " nvfp4(mse)" else if (gdp_mxfp8) " mxfp8" else " bf16",
         config.n_dsa,
         config.n_moe,
         config.n_dense,

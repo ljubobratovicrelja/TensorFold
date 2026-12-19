@@ -57,6 +57,7 @@ fn runGdpBatch(k: *const kern.Kernels, s: Stream, c: *const cfg.Config, g: *cons
     const part = sc.qmmf_part.ptr;
     const pw = st.Scratch.gdpProjWidth(c);
     try matmul(k, s, sc.normed.ptr, total_rows, g.w_in, sc.gdp_proj.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .gdp_proj);
 
     var gl: kern.GdpLanes = .{ .n = @intCast(batch.len) };
     var max_rows: usize = 0;
@@ -79,7 +80,9 @@ fn runGdpBatch(k: *const kern.Kernels, s: Stream, c: *const cfg.Config, g: *cons
     try k.gdpShiftConvLanes(s, sc.gdp_proj.ptr, conv_dim, pw, conv_snap_stride, gl);
     try k.gdpRecurrenceLanes(s, sc.gdp_qn.ptr, sc.gdp_kn.ptr, sc.gdp_vn.ptr, sc.gdp_ab.ptr, sc.gdp_o.ptr, c.gdp_v_heads, c.gdp_householder, ssm_snap_stride, gl);
     try k.gdpOnormGate(s, sc.gdp_o.ptr, sc.gdp_proj.ptr, g.o_norm, sc.gdp_onorm.ptr, total_rows, c.gdp_v_heads, conv_dim, pw, c.norm_eps);
+    if (sc.stage_timer) |tm| tm.mark(s, .gdp_kern);
     try matmul(k, s, sc.gdp_onorm.ptr, total_rows, g.wo, sc.mixer_out.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .gdp_proj);
 }
 
 fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cfg.Config, dsa: *const wts.DsaWeights, batch: []const BatchLane, sc: *st.Scratch, kv_idx: usize, total_rows: usize, gcfg: DsaGraphCfg) !void {
@@ -91,6 +94,7 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
 
     try matmul(k, s, x, total_rows, dsa.wqkv, sc.dsa_qkv.ptr, part);
     try matmul(k, s, x, total_rows, dsa.idx_wkw, sc.dsa_idx_kw.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .dsa_proj);
     try k.layerNorm(s, sc.dsa_idx_kw.ptr, dsa.idx_k_norm_w, dsa.idx_k_norm_b, sc.dsa_idx_k.ptr, total_rows, c.dsa_idx_dim, idx_kw_stride, c.dsa_norm_eps);
 
     var dl: kern.DsaLanes = .{ .pos_buf = gcfg.pos_buf, .n = @intCast(batch.len), .pos_offset = @intCast(gcfg.pos_offset) };
@@ -168,7 +172,9 @@ fn runDsaBatch(d: *const Driver, k: *const kern.Kernels, s: Stream, c: *const cf
         try k.dsaMqaTcLanes(s, sc.dsa_qkv.ptr, qkv_stride, topk_ptr, sc.mqa_part_out.ptr, sc.mqa_part_ml.ptr, sc.dsa_attn_out.ptr, total_rows, max_rows, c.n_heads, c.dsa_topk, n_splits, dl, kv8);
     }
 
+    if (sc.stage_timer) |tm| tm.mark(s, .dsa_attn);
     try matmul(k, s, sc.dsa_attn_out.ptr, total_rows, dsa.wo, sc.mixer_out.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .dsa_proj);
 }
 
 fn runMoe(k: *const kern.Kernels, s: Stream, c: *const cfg.Config, moe: *const wts.MoeFfn, sc: *const st.Scratch, r: usize, moe_idx: usize) !void {
@@ -180,17 +186,23 @@ fn runMoe(k: *const kern.Kernels, s: Stream, c: *const cfg.Config, moe: *const w
     try matmulF32(k, s, routed_in, r, moe.gate, sc.router_logits.ptr, part);
     try k.routeTopk(s, sc.router_logits.ptr, moe.router_biases, sc.top_idx.ptr, sc.top_wt.ptr, r, c.num_experts, top_k, c.routed_scale, sc.moe_auto_k_min, sc.moe_auto_mass, moe_idx, sc.moe_prof_k_hist);
     try k.moePlan(s, sc.top_idx.ptr, r * top_k, c.num_experts, if (r > 512) 64 else 16, sc.moe_members.ptr, sc.moe_items.ptr, sc.moe_counts.ptr);
+    if (sc.stage_timer) |tm| tm.mark(s, .moe_route);
 
     try matmul(k, s, routed_in, r, moe.down_proj, sc.latent_in.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .moe_latent_proj);
     try k.mxfp4W1(s, sc.latent_in.ptr, moe.w1_packed, sc.moe_items.ptr, sc.moe_counts.ptr, sc.moe_members.ptr, sc.moe_inter.ptr, r, top_k, c.expert_hidden_dim, c.expert_latent_dim, c.clamp_scale);
     try k.mxfp4W2(s, sc.moe_inter.ptr, moe.w2_packed, sc.moe_items.ptr, sc.moe_counts.ptr, sc.moe_members.ptr, sc.moe_pair_out.ptr, r, c.expert_latent_dim, c.expert_hidden_dim);
+    if (sc.stage_timer) |tm| tm.mark(s, .moe_routed_mxfp4);
     try k.moeCombineNorm(s, sc.moe_pair_out.ptr, sc.top_wt.ptr, moe.routed_norm, sc.latent_out.ptr, r, top_k, c.expert_latent_dim, c.norm_eps, sc.top_idx.ptr, c.num_experts, moe_idx, sc.moe_prof_hits, sc.moe_prof_wt, sc.moe_prof_reap);
+    if (sc.stage_timer) |tm| tm.mark(s, .moe_combine);
     try matmul(k, s, sc.latent_out.ptr, r, moe.up_proj, sc.routed_out.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .moe_latent_proj);
 
     const sh_inter = c.expert_hidden_dim * c.num_shared_experts;
     try matmul(k, s, shared_in, r, moe.shared_w1, sc.ffn_inter.ptr, part);
     try k.clampedRelu2(s, sc.ffn_inter.ptr, sc.ffn_inter.ptr, r * sh_inter, c.clamp_scale);
     try matmul(k, s, sc.ffn_inter.ptr, r, moe.shared_w2, sc.ffn_out.ptr, part);
+    if (sc.stage_timer) |tm| tm.mark(s, .moe_shared);
 }
 
 /// Run the NemoChonk trunk over `batch` lanes whose token IDs are already in `ids_dev [total_rows]`.
@@ -213,8 +225,10 @@ pub fn runTrunkBatchDev(
     const c = &w.config;
     if (total_rows == 0 or total_rows > sc.max_rows or batch.len == 0 or batch.len > kern.max_lanes) return error.BadBatchSize;
 
+    if (sc.stage_timer) |tm| tm.begin(s);
     try k.embedWide(s, ids_dev, w.tok_embeddings, sc.streams.ptr, total_rows, c.dim, c.num_residuals);
     if (img.src != 0) try img.tower.?.splice(s, img.features, img.src, sc.streams.ptr, total_rows, c.dim, c.num_residuals);
+    if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
 
     var moe_idx: usize = 0;
     for (w.blocks) |*b| {
@@ -222,25 +236,31 @@ pub fn runTrunkBatchDev(
             try k.wideReadNorm(s, sc.streams.ptr, b.ffn.moe.shortcut_read_logit, b.ffn.moe.shortcut_pre_norm, sc.shortcut_normed.ptr, total_rows, c.dim, c.num_residuals, c.norm_eps);
         }
         try k.wideReadNorm(s, sc.streams.ptr, b.attn_conn.read_logit, b.attn_norm, sc.normed.ptr, total_rows, c.dim, c.num_residuals, c.norm_eps);
+        if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
         switch (b.mixer) {
             .gdp => |*g| try runGdpBatch(k, s, c, g, batch, sc, b.spec.mixer_slot, total_rows),
             .dsa => |*dsa| try runDsaBatch(d, k, s, c, dsa, batch, sc, b.spec.mixer_slot, total_rows, gcfg),
         }
         try k.wideWrite(s, sc.streams.ptr, sc.mixer_out.ptr, 0, b.attn_conn.write_logit, b.attn_conn.ret_logit, total_rows, c.dim, c.num_residuals, c.max_forget);
+        if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
 
         if (b.ffn_conn) |fc| {
             try k.wideReadNorm(s, sc.streams.ptr, fc.read_logit, b.ffn_norm, sc.normed.ptr, total_rows, c.dim, c.num_residuals, c.norm_eps);
+            if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
             switch (b.ffn) {
                 .dense => |*df| {
                     try matmul(k, s, sc.normed.ptr, total_rows, df.w1, sc.ffn_inter.ptr, sc.qmmf_part.ptr);
                     try k.clampedRelu2(s, sc.ffn_inter.ptr, sc.ffn_inter.ptr, total_rows * c.hidden_dim, c.clamp_scale);
                     try matmul(k, s, sc.ffn_inter.ptr, total_rows, df.w2, sc.ffn_out.ptr, sc.qmmf_part.ptr);
+                    if (sc.stage_timer) |tm| tm.mark(s, .dense_ffn);
                     try k.wideWrite(s, sc.streams.ptr, sc.ffn_out.ptr, 0, fc.write_logit, fc.ret_logit, total_rows, c.dim, c.num_residuals, c.max_forget);
+                    if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
                 },
                 .moe => |*moe| {
                     try runMoe(k, s, c, moe, sc, total_rows, moe_idx);
                     moe_idx += 1;
                     try k.wideWrite(s, sc.streams.ptr, sc.ffn_out.ptr, sc.routed_out.ptr, fc.write_logit, fc.ret_logit, total_rows, c.dim, c.num_residuals, c.max_forget);
+                    if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
                 },
                 .none => {},
             }
@@ -248,6 +268,7 @@ pub fn runTrunkBatchDev(
     }
 
     try k.wideReadNorm(s, sc.streams.ptr, w.wide_readout_logit, w.final_norm, sc.normed.ptr, total_rows, c.dim, c.num_residuals, c.norm_eps);
+    if (sc.stage_timer) |tm| tm.mark(s, .embed_res);
 
     if (hidden_dst != 0) {
         const h_rows = if (logits_rows > 0) logits_rows else 1;
@@ -258,7 +279,9 @@ pub fn runTrunkBatchDev(
         const start_row = total_rows - logits_rows;
         const h_ptr = sc.normed.ptr + start_row * c.dim * 2;
         try projectVerifyHead(k, s, w, sc, h_ptr, logits_rows, logits_dst);
+        if (sc.stage_timer) |tm| tm.mark(s, .lm_head);
     }
+    if (sc.stage_timer) |tm| tm.finish(total_rows, false);
 }
 
 /// Convenience single-lane trunk entry point (prefill, queue, fallback rollback).
@@ -302,6 +325,9 @@ pub fn runMtpBatchDev(
     const c = &w.config;
     if (total_rows == 0 or total_rows > sc.max_rows or batch.len == 0 or batch.len > kern.max_lanes) return error.BadBatchSize;
 
+    const mtp_timer = sc.stage_timer;
+    if (mtp_timer) |tm| tm.begin(s);
+    defer if (mtp_timer) |tm| tm.finish(total_rows, true);
     try k.embedSingle(s, ids_dev, w.tok_embeddings, sc.mtp_e.ptr, total_rows, c.dim);
     try k.rmsNorm(s, sc.mtp_e.ptr, mtp.norm_e, sc.mtp_e.ptr, total_rows, c.dim, c.norm_eps);
     try k.rmsNorm(s, hidden_in, mtp.norm_h, sc.mtp_h.ptr, total_rows, c.dim, c.norm_eps);

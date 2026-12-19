@@ -246,7 +246,7 @@ pub const Kernels = struct {
         try launch.launch(k.fn_pack_mxfp8, .{ .grid = .{ .x = cdiv(npad * cols, 256) }, .block = .{ .x = 256 } }, s, &a);
     }
 
-    pub fn quantNvfp4Bf16(k: *const Kernels, s: Stream, src: u64, raw_codes: u64, raw_scales: u64, global_scale: f32, n: usize, cols: usize) !void {
+    pub fn quantNvfp4Bf16(k: *const Kernels, s: Stream, src: u64, raw_codes: u64, raw_scales: u64, global_scale: f32, n: usize, cols: usize, mse_align: bool) !void {
         const total_g = n * (cols / 16);
         var a: launch.Args = .{};
         a.add(src);
@@ -255,6 +255,7 @@ pub const Kernels = struct {
         a.add(global_scale);
         a.add(@as(i32, @intCast(n)));
         a.add(@as(i32, @intCast(cols)));
+        a.add(@as(i32, if (mse_align) 1 else 0));
         try launch.launch(k.fn_quant_nvfp4_bf16, .{ .grid = .{ .x = cdiv(total_g, 16) }, .block = .{ .x = 256 } }, s, &a);
     }
 

@@ -14,6 +14,141 @@ pub const decode_batch_rows: usize = 64; // max combined rows across all active 
 pub const mqa_splits: usize = 8;
 pub const max_snap: usize = 5; // per-step GDP snapshots for zero-replay rollback up to 6-token verify windows
 
+pub const StageId = enum(u8) {
+    embed_res,
+    gdp_proj,
+    gdp_kern,
+    dsa_proj,
+    dsa_attn,
+    dense_ffn,
+    moe_route,
+    moe_latent_proj,
+    moe_routed_mxfp4,
+    moe_combine,
+    moe_shared,
+    lm_head,
+    mtp,
+};
+
+pub const n_stages = 13;
+pub const n_buckets = 3; // 0: decode (<=16 rows), 1: batch (17..64 rows), 2: prefill (>64 rows)
+pub const max_stage_events = 512;
+
+/// Optional CUDA-event per-stage profiler (enabled only when TF_NEMOCHONK_STAGE_TIMING=1).
+/// Records consecutive GPU events asynchronously and syncs once at pass end.
+pub const StageTimer = struct {
+    events: [max_stage_events + 1]cuda.Event,
+    tags: [max_stage_events]u8 = @splat(0),
+    count: usize = 0,
+    active: bool = false,
+    ms: [n_buckets][n_stages]f64 = @splat(@splat(0.0)),
+    passes: [n_buckets]u64 = @splat(0),
+    rows_sum: [n_buckets]u64 = @splat(0),
+    mtp_ms: [n_buckets]f64 = @splat(0.0),
+    mtp_calls: [n_buckets]u64 = @splat(0),
+
+    pub fn init(d: *const cuda.Driver) !StageTimer {
+        var st_t: StageTimer = undefined;
+        st_t.count = 0;
+        st_t.active = false;
+        st_t.ms = @splat(@splat(0.0));
+        st_t.passes = @splat(0);
+        st_t.rows_sum = @splat(0);
+        st_t.mtp_ms = @splat(0.0);
+        st_t.mtp_calls = @splat(0);
+        var built: usize = 0;
+        errdefer for (st_t.events[0..built]) |*ev| ev.deinit();
+        for (&st_t.events) |*ev| {
+            ev.* = try cuda.Event.init(d, true);
+            built += 1;
+        }
+        return st_t;
+    }
+
+    pub fn deinit(t: *StageTimer) void {
+        for (&t.events) |*ev| ev.deinit();
+    }
+
+    pub fn bucket(rows: usize) usize {
+        if (rows <= 16) return 0;
+        if (rows <= 64) return 1;
+        return 2;
+    }
+
+    pub fn begin(t: *StageTimer, s: Stream) void {
+        t.count = 0;
+        t.active = true;
+        t.events[0].record(s) catch {
+            t.active = false;
+        };
+    }
+
+    pub fn mark(t: *StageTimer, s: Stream, id: StageId) void {
+        if (!t.active or t.count >= max_stage_events) return;
+        t.tags[t.count] = @intFromEnum(id);
+        t.events[t.count + 1].record(s) catch {
+            t.active = false;
+            return;
+        };
+        t.count += 1;
+    }
+
+    pub fn finish(t: *StageTimer, rows: usize, is_mtp: bool) void {
+        if (!t.active or t.count == 0) {
+            t.active = false;
+            return;
+        }
+        t.active = false;
+        t.events[t.count].synchronize() catch return;
+        const b = bucket(rows);
+        if (is_mtp) {
+            const dt = cuda.Event.elapsedMs(t.events[0], t.events[t.count]) catch return;
+            t.mtp_ms[b] += @floatCast(dt);
+            t.mtp_calls[b] += 1;
+            return;
+        }
+        t.passes[b] += 1;
+        t.rows_sum[b] += rows;
+        for (0..t.count) |i| {
+            const dt = cuda.Event.elapsedMs(t.events[i], t.events[i + 1]) catch continue;
+            t.ms[b][t.tags[i]] += @floatCast(dt);
+        }
+    }
+
+    pub fn log(t: *const StageTimer, gpa: std.mem.Allocator, tag: []const u8) void {
+        const bnames = [_][]const u8{ "decode(<=16)", "batch(17..64)", "prefill(>64)" };
+        const snames = [_][]const u8{
+            "embed_res", "gdp_proj", "gdp_kern", "dsa_proj", "dsa_attn",
+            "dense_ffn", "moe_route", "moe_latent", "moe_mxfp4", "moe_combine",
+            "moe_shared", "lm_head", "mtp",
+        };
+        for (0..n_buckets) |b| {
+            if (t.passes[b] == 0 and t.mtp_calls[b] == 0) continue;
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            const w = &aw.writer;
+            const p = @as(f64, @floatFromInt(@max(t.passes[b], 1)));
+            var tot: f64 = 0.0;
+            for (0..n_stages) |si| tot += t.ms[b][si];
+            const tot_p = tot / p;
+            const avg_r = @as(f64, @floatFromInt(t.rows_sum[b])) / p;
+            w.print("nemochonk stage-timing ({s}) {s}: passes={d} avg_rows={d:.1} trunk={d:.2}ms", .{ tag, bnames[b], t.passes[b], avg_r, tot_p }) catch continue;
+            if (tot > 0.0) {
+                for (0..n_stages) |si| {
+                    if (t.ms[b][si] <= 0.0) continue;
+                    const ms_p = t.ms[b][si] / p;
+                    const pct = 100.0 * t.ms[b][si] / tot;
+                    w.print(" | {s}={d:.2}ms({d:.1}%)", .{ snames[si], ms_p, pct }) catch continue;
+                }
+            }
+            if (t.mtp_calls[b] > 0) {
+                w.print(" | mtp_call={d:.2}ms(n={d})", .{ t.mtp_ms[b] / @as(f64, @floatFromInt(t.mtp_calls[b])), t.mtp_calls[b] }) catch continue;
+            }
+            std.log.info("{s}", .{aw.written()});
+        }
+    }
+};
+
 /// One active sequence's caches: 8 DSA + 1 optional MTP KV/indexer caches, 32 GDP recurrent & conv states.
 pub const Slot = struct {
     k_cache: DeviceBuffer, // [n_kv_layers, context, 256] BF16
@@ -237,6 +372,7 @@ pub const Scratch = struct {
     moe_prof_hits: u64 = 0,
     moe_prof_wt: u64 = 0,
     moe_prof_reap: u64 = 0,
+    stage_timer: ?*StageTimer = null,
 
     pub fn gdpProjWidth(c: *const cfg.Config) usize {
         return c.gdpConvDim() + c.gdpGateDim() + c.gdp_v_heads + c.gdp_v_heads * c.gdp_householder;
@@ -266,6 +402,7 @@ pub const Scratch = struct {
         sc.moe_prof_hits = 0;
         sc.moe_prof_wt = 0;
         sc.moe_prof_reap = 0;
+        sc.stage_timer = null;
         sc.ids = try DeviceBuffer.alloc(d, r * 4);
         errdefer sc.ids.free();
         sc.streams = try DeviceBuffer.alloc(d, r * c.num_residuals * c.dim * 2);

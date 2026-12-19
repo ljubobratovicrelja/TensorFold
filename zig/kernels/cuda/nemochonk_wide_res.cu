@@ -436,14 +436,21 @@ __device__ __forceinline__ uint8_t f32_to_e2m1(float x) {
     return sign | mag;
 }
 
-// GPU BF16 -> raw NVFP4 codes [n, k/2] + E4M3 scales [n, k/16] for fast draft lm_head (16 threads per group).
+__device__ __forceinline__ float e2m1_to_f32(uint8_t nib) {
+    constexpr float LUT[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = LUT[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+
+// GPU BF16 -> raw NVFP4 codes [n, k/2] + E4M3 scales [n, k/16] (16 threads per group).
+// When mse_align != 0, searches a small per-block scale multiplier grid to minimize ||W_bf16 - W_dequant||_2^2.
 // Grid: (ceil(n * (k/16) / 16)), Block: 256 (16 half-warps).
 extern "C" __global__ void __launch_bounds__(256) nemochonk_quant_nvfp4_bf16(
     const __nv_bfloat16* __restrict__ src,
     uint8_t* __restrict__ raw_codes,
     uint8_t* __restrict__ raw_scales,
     float global_scale,
-    int n, int k) {
+    int n, int k, int mse_align) {
     const size_t total_g = static_cast<size_t>(n) * (k >> 4);
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
@@ -453,16 +460,41 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_quant_nvfp4_bf16(
     float amax = fabsf(v);
 #pragma unroll
     for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    const float s_raw = (global_scale > 0.0f) ? (amax / (6.0f * global_scale)) : 0.0f;
-    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(s_raw, __NV_SATFINITE, __NV_E4M3);
-    const float s_dec = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3))) * global_scale;
-    const float inv_s = (s_dec > 0.0f) ? (1.0f / s_dec) : 0.0f;
-    const uint32_t nib = f32_to_e2m1(v * inv_s);
-    const uint32_t hi_nib = __shfl_down_sync(0xffffffffu, nib, 1);
-    if ((hl & 1) == 0) {
-        raw_codes[gid * 8 + (hl >> 1)] = static_cast<uint8_t>((nib & 0xFu) | ((hi_nib & 0xFu) << 4));
+
+    __nv_fp8_storage_t best_sb = 0;
+    uint32_t best_nib = 0;
+    if (mse_align != 0 && global_scale > 0.0f && amax > 0.0f) {
+        constexpr float MULTS[8] = {1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f, 1.06f, 1.12f};
+        float best_err = 3.402823466e+38f;
+        const float base = amax / (6.0f * global_scale);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(base * MULTS[m], __NV_SATFINITE, __NV_E4M3);
+            const float s_dec = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3))) * global_scale;
+            const float inv_s = (s_dec > 0.0f) ? (1.0f / s_dec) : 0.0f;
+            const uint8_t nib = f32_to_e2m1(v * inv_s);
+            const float diff = v - e2m1_to_f32(nib) * s_dec;
+            float err = diff * diff;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) err += __shfl_xor_sync(0xffffffffu, err, off);
+            if (err < best_err) {
+                best_err = err;
+                best_sb = sb;
+                best_nib = nib;
+            }
+        }
+    } else {
+        const float s_raw = (global_scale > 0.0f) ? (amax / (6.0f * global_scale)) : 0.0f;
+        best_sb = __nv_cvt_float_to_fp8(s_raw, __NV_SATFINITE, __NV_E4M3);
+        const float s_dec = __half2float(__half(__nv_cvt_fp8_to_halfraw(best_sb, __NV_E4M3))) * global_scale;
+        const float inv_s = (s_dec > 0.0f) ? (1.0f / s_dec) : 0.0f;
+        best_nib = f32_to_e2m1(v * inv_s);
     }
-    if (hl == 0) raw_scales[gid] = static_cast<uint8_t>(sb);
+    const uint32_t hi_nib = __shfl_down_sync(0xffffffffu, best_nib, 1);
+    if ((hl & 1) == 0) {
+        raw_codes[gid * 8 + (hl >> 1)] = static_cast<uint8_t>((best_nib & 0xFu) | ((hi_nib & 0xFu) << 4));
+    }
+    if (hl == 0) raw_scales[gid] = static_cast<uint8_t>(best_sb);
 }
 
 // GPU packer matching nvfp4.zig:packWords + nvfp4.zig:packScales bit-for-bit.
