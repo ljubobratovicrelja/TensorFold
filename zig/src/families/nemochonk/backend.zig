@@ -735,13 +735,25 @@ pub const Backend = struct {
         const l = if (going) x.lanes_map.getPtr(s).? else try x.opening(s);
         errdefer x.dropLane(s);
         if (s.isCancelled()) return error.Cancelled;
-        // Run prefill chunks directly so LaneHost's --decode-share wall-time accounting works.
-        // Cap chunk size to 512 rows when active decoders exist so decode interleaves smoothly (~200 ms chunks).
         const has_dec = x.hasActiveDecoders(s);
-        const eff_cap: u32 = if (has_dec) (if (cap > 0) @min(cap, 512) else 512) else cap;
-        const done = try x.chunk(s, l, eff_cap);
-        if (has_dec) try x.s.synchronize();
-        return done;
+        if (has_dec and s.images.len == 0) {
+            const p = s.prompt();
+            const at = l.fill.?;
+            const step_max: usize = if (cap > 0) @min(@as(usize, cap), 2048) else @min(prompt_rows, 2048);
+            var end = @min(p.len, at + step_max);
+            var hit_mark = false;
+            for (s.reuse.marks) |mk| if (mk > at and mk < end) {
+                end = mk;
+                hit_mark = true;
+            };
+            // Piggyback intermediate non-image, non-mark chunks onto the next decode batch (one forward pass).
+            if (end < p.len and !hit_mark and end > at) {
+                x.pending_prefill = .{ .stream = s, .at = at, .end = end };
+                return false;
+            }
+        }
+        const eff_cap: u32 = if (has_dec) (if (cap > 0) @min(cap, 2048) else 2048) else cap;
+        return try x.chunk(s, l, eff_cap);
     }
 
     fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
